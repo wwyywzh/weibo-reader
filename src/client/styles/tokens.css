@@ -1,0 +1,245 @@
+/* Editorial RSS Reader Design Tokens — Warm Paper (Light) & Warm Charcoal (Dark) */
+
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-sidebar: #F3F2EE;
+  --bg-list: #FFFFFF;
+  --bg-reader: #FAF9F6;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #EAE7DF;
+  --bg-hover: rgba(28, 27, 25, 0.045);
+  --bg-active: rgba(217, 75, 56, 0.09);
+  --bg-selected-item: #F4F1EA;
+  --bg-retweet: #F2EFE8;
+  --bg-overlay: rgba(20, 19, 17, 0.48);
+  --bg-lightbox: rgba(14, 14, 13, 0.94);
+
+  /* Ink */
+  --ink-primary: #1C1B19;
+  --ink-secondary: #5C5952;
+  --ink-muted: #848078;
+  --ink-inverse: #FAF9F6;
+
+  /* Accent (Cinnabar / Seal Red) */
+  --accent: #D94B38;
+  --accent-hover: #C03D2B;
+  --accent-soft: rgba(217, 75, 56, 0.11);
+  --accent-ink: #FFFFFF;
+
+  /* Semantic */
+  --status-ok: #2D7D46;
+  --status-ok-soft: rgba(45, 125, 70, 0.12);
+  --status-warn: #B86B14;
+  --status-warn-soft: rgba(184, 107, 20, 0.12);
+  --status-err: #C43627;
+  --status-err-soft: rgba(196, 54, 39, 0.12);
+  --verified: #D9822B;
+  --star: #D9822B;
+  --star-soft: rgba(217, 130, 43, 0.14);
+
+  /* Safe Area Insets (iOS notch / home bar) */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+
+  /* Borders & Hairlines */
+  --border-hairline: #E5E2DA;
+  --border-strong: #D3CEC3;
+
+  /* Shadows */
+  --shadow-modal: 0 24px 64px -16px rgba(20, 19, 17, 0.24), 0 4px 12px rgba(20, 19, 17, 0.08);
+  --shadow-card: 0 1px 2px rgba(20, 19, 17, 0.05);
+  --shadow-toast: 0 10px 30px -8px rgba(20, 19, 17, 0.22);
+
+  /* Typography */
+  --font-sans: "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Layout Dimensions */
+  --sidebar-width: 248px;
+  --list-width: 372px;
+  --topbar-height: 52px;
+
+  /* Radii */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-full: 9999px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-sidebar: #181816;
+  --bg-list: #1E1D1B;
+  --bg-reader: #141413;
+  --bg-surface: #22211E;
+  --bg-subtle: #2A2824;
+  --bg-hover: rgba(235, 233, 228, 0.06);
+  --bg-active: rgba(226, 100, 82, 0.16);
+  --bg-selected-item: #272521;
+  --bg-retweet: #1D1C1A;
+  --bg-overlay: rgba(0, 0, 0, 0.65);
+  --bg-lightbox: rgba(8, 8, 7, 0.96);
+
+  --ink-primary: #EBE9E4;
+  --ink-secondary: #B1ACA2;
+  --ink-muted: #7F7A70;
+  --ink-inverse: #141413;
+
+  --accent: #E26452;
+  --accent-hover: #EB7665;
+  --accent-soft: rgba(226, 100, 82, 0.16);
+  --accent-ink: #141413;
+
+  --status-ok: #59B472;
+  --status-ok-soft: rgba(89, 180, 114, 0.16);
+  --status-warn: #E29B47;
+  --status-warn-soft: rgba(226, 155, 71, 0.16);
+  --status-err: #E86D5F;
+  --status-err-soft: rgba(232, 109, 95, 0.16);
+  --verified: #E8A24A;
+  --star: #E8A24A;
+  --star-soft: rgba(232, 162, 74, 0.18);
+
+  --border-hairline: #2E2C28;
+  --border-strong: #3E3B35;
+
+  --shadow-modal: 0 24px 64px -16px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-toast: 0 12px 32px -8px rgba(0, 0, 0, 0.55);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overscroll-behavior-y: none;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ink-primary);
+  background: var(--bg-reader);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button,
+a {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+button {
+  cursor: pointer;
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+/* Refined thin scrollbars */
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(132, 128, 120, 0.28);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(132, 128, 120, 0.48);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modalRise {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.spin {
+  animation: spin 0.9s linear infinite;
+}

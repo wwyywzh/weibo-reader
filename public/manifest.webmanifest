@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "微阅 · 微博 RSS 阅读器",
+  "short_name": "微阅",
+  "description": "简洁高效的三栏式新浪微博 RSS 聚合阅读器，支持跨设备同步、分组管理、星标收藏与无损图片浏览。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#FAF9F6",
+  "theme_color": "#D94B38",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

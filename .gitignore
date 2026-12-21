@@ -1,0 +1,12 @@
+node_modules
+dist
+.wrangler
+.dev.vars*
+*.log
+
+!.dev.vars.example
+.env*
+!.env.example
+.cloudflare/
+*.tsbuildinfo
+
