@@ -640,6 +640,9 @@ export interface ListPostsOptions {
   groupId?: number | "ungrouped";
   unreadOnly?: boolean;
   starredOnly?: boolean;
+  originalOnly?: boolean;
+  mediaOnly?: boolean;
+  since?: number;
   q?: string;
   cursor?: string;
   limit?: number;
@@ -679,12 +682,31 @@ export async function listPosts(
   if (options.starredOnly) {
     clauses.push("p.is_starred = 1");
   }
-  if (options.q && options.q.trim()) {
-    const pattern = `%${options.q.trim().replace(/[\\%_]/g, "\\$&")}%`;
+  if (options.originalOnly) {
+    clauses.push("p.is_retweet = 0");
+  }
+  if (options.mediaOnly) {
     clauses.push(
-      "(p.text_plain LIKE ? ESCAPE '\\' OR COALESCE(p.retweeted_json, '') LIKE ? ESCAPE '\\' OR COALESCE(s.screen_name, '') LIKE ? ESCAPE '\\')"
+      `(p.media_json != '[]' OR COALESCE(p.page_info_json, '') LIKE '%"type":"video"%' OR COALESCE(p.retweeted_json, '') LIKE '%"largeUrl"%' OR COALESCE(p.retweeted_json, '') LIKE '%"type":"video"%')`
     );
-    params.push(pattern, pattern, pattern);
+  }
+  if (typeof options.since === "number" && Number.isFinite(options.since) && options.since > 0) {
+    clauses.push("p.published_at >= ?");
+    params.push(Math.floor(options.since));
+  }
+  if (options.q && options.q.trim()) {
+    const terms = options.q
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 6);
+    for (const term of terms) {
+      const pattern = `%${term.replace(/[\\%_]/g, "\\$&")}%`;
+      clauses.push(
+        "(p.text_plain LIKE ? ESCAPE '\\' OR COALESCE(p.retweeted_json, '') LIKE ? ESCAPE '\\' OR COALESCE(s.screen_name, '') LIKE ? ESCAPE '\\')"
+      );
+      params.push(pattern, pattern, pattern);
+    }
   }
 
   const sortExpr = options.starredOnly
@@ -868,3 +890,141 @@ export async function listRecentSyncLogs(
     errorSummary: row.error_summary,
   }));
 }
+
+export async function listSubscriptionHealth(
+  db: D1Database
+): Promise<
+  Array<{
+    weiboUid: string;
+    screenName: string;
+    status: "active" | "paused" | "error";
+    lastFetchedAt: number | null;
+    consecutiveErrors: number;
+    lastError: string | null;
+    totalCount: number;
+  }>
+> {
+  const result = await db
+    .prepare(
+      `SELECT
+         s.weibo_uid,
+         s.screen_name,
+         s.status,
+         s.last_fetched_at,
+         s.consecutive_errors,
+         s.last_error,
+         COUNT(p.id) AS total_count
+       FROM subscriptions s
+       LEFT JOIN posts p ON p.weibo_uid = s.weibo_uid
+       GROUP BY s.id
+       ORDER BY s.consecutive_errors DESC, COALESCE(s.last_fetched_at, 0) ASC, s.id ASC`
+    )
+    .all<{
+      weibo_uid: string;
+      screen_name: string;
+      status: "active" | "paused" | "error";
+      last_fetched_at: number | null;
+      consecutive_errors: number;
+      last_error: string | null;
+      total_count: number;
+    }>();
+
+  return (result.results ?? []).map((row) => ({
+    weiboUid: row.weibo_uid,
+    screenName: row.screen_name,
+    status: row.status,
+    lastFetchedAt: row.last_fetched_at,
+    consecutiveErrors: row.consecutive_errors,
+    lastError: row.last_error,
+    totalCount: Number(row.total_count ?? 0),
+  }));
+}
+
+export async function countAllPosts(db: D1Database): Promise<number> {
+  const row = await db
+    .prepare("SELECT COUNT(*) AS count FROM posts")
+    .first<{ count: number }>();
+  return Number(row?.count ?? 0);
+}
+
+/**
+ * Deletes read, unstarred posts older than `retentionDays` days.
+ * Unread posts and starred posts are always preserved.
+ */
+export async function cleanupOldPosts(
+  db: D1Database,
+  retentionDays: number
+): Promise<number> {
+  if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
+    return 0;
+  }
+  const cutoff = Date.now() - Math.floor(retentionDays) * 86_400_000;
+  const res = await db
+    .prepare(
+      `DELETE FROM posts
+       WHERE is_read = 1
+         AND is_starred = 0
+         AND published_at < ?`
+    )
+    .bind(cutoff)
+    .run();
+  return Number(res.meta?.changes ?? 0);
+}
+
+export async function listAllStarredPosts(
+  db: D1Database,
+  limit = 500
+): Promise<PostDto[]> {
+  const result = await db
+    .prepare(
+      `SELECT
+         p.*,
+         s.screen_name,
+         s.avatar_url,
+         s.verified,
+         s.verified_reason
+       FROM posts p
+       LEFT JOIN subscriptions s ON s.weibo_uid = p.weibo_uid
+       WHERE p.is_starred = 1
+       ORDER BY COALESCE(p.starred_at, p.published_at) DESC, p.id DESC
+       LIMIT ?`
+    )
+    .bind(Math.min(Math.max(limit, 1), 1000))
+    .all<PostJoinRow>();
+  return (result.results ?? []).map(mapPostRow);
+}
+
+export async function updatePostExpandedText(
+  db: D1Database,
+  id: number,
+  patch: {
+    textHtml?: string;
+    textPlain?: string;
+    retweeted?: RetweetedPost | null;
+  }
+): Promise<boolean> {
+  const sets: string[] = [];
+  const params: Array<string | number | null> = [];
+
+  if (patch.textHtml !== undefined) {
+    sets.push("text_html = ?");
+    params.push(patch.textHtml);
+  }
+  if (patch.textPlain !== undefined) {
+    sets.push("text_plain = ?");
+    params.push(patch.textPlain);
+  }
+  if (patch.retweeted !== undefined) {
+    sets.push("retweeted_json = ?");
+    params.push(patch.retweeted ? JSON.stringify(patch.retweeted) : null);
+  }
+  if (sets.length === 0) return false;
+
+  params.push(id);
+  const res = await db
+    .prepare(`UPDATE posts SET ${sets.join(", ")} WHERE id = ?`)
+    .bind(...params)
+    .run();
+  return Number(res.meta?.changes ?? 0) > 0;
+}
+

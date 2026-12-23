@@ -1,13 +1,17 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { AppEnv } from "./env";
+import type { SettingsDto } from "../shared/types";
 import {
   validateAddSubscriptionBody,
+  validateCleanupBody,
   validateCreateGroupBody,
+  validateImportSubscriptionsBody,
   validateLoginBody,
   validateMarkAllReadBody,
   validateReadStateBody,
   validateSetupBody,
   validateStarStateBody,
+  validateTestCookieBody,
   validateUpdateGroupBody,
   validateUpdateSettingsBody,
   validateUpdateSubscriptionBody,
@@ -24,16 +28,22 @@ import {
   verifyPassword,
 } from "./auth";
 import {
+  cleanupOldPosts,
+  countAllPosts,
   createGroup,
   deleteGroup,
   deleteSetting,
   deleteSubscriptionCascade,
   getGroupById,
   getPostById,
+  getSetting,
   getSettingWithMeta,
   getSubscriptionByUid,
+  listAllStarredPosts,
+  listGroupsRaw,
   listPosts,
   listRecentSyncLogs,
+  listSubscriptionHealth,
   listSubscriptionsWithCounts,
   markAllRead,
   setPostReadState,
@@ -41,6 +51,7 @@ import {
   setSetting,
   setSubscriptionGroup,
   updateGroup,
+  updatePostExpandedText,
   upsertSubscription,
 } from "./db/queries";
 import {
@@ -50,8 +61,15 @@ import {
   clearVisitorCookieCache,
   maskCookiePreview,
 } from "./weibo/cookie";
-import { fetchUserProfile, resolveWeiboUid } from "./weibo/client";
+import {
+  fetchLongText,
+  fetchUserProfile,
+  resolveWeiboUid,
+  testWeiboCookie,
+} from "./weibo/client";
+import { htmlToPlainText, sanitizeWeiboHtml } from "./weibo/sanitize";
 import { syncBatchSubscriptions, syncSingleSubscription } from "./weibo/sync";
+import { renderAtomXml, renderRssXml, renderStarredMarkdown } from "./feed";
 
 const MEDIA_ALLOWED_SUFFIXES = [
   "sinaimg.cn",
@@ -62,6 +80,73 @@ const MEDIA_ALLOWED_SUFFIXES = [
 ];
 
 const CRON_SCHEDULE = "*/15 * * * *";
+const RETENTION_DAYS_KEY = "retention_days";
+const LAST_CLEANUP_AT_KEY = "last_cleanup_at";
+const LAST_CLEANUP_DELETED_KEY = "last_cleanup_deleted";
+const RSS_FEED_TOKEN_KEY = "rss_feed_token";
+
+function generateRandomHexToken(bytesLen = 24): string {
+  const bytes = new Uint8Array(bytesLen);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function buildSettingsDto(env: AppEnv): Promise<SettingsDto> {
+  const [
+    customMeta,
+    visitorMeta,
+    authState,
+    recentSyncLogs,
+    retentionRaw,
+    lastCleanupAtRaw,
+    lastCleanupDeletedRaw,
+    rssTokenRaw,
+    subscriptionHealth,
+  ] = await Promise.all([
+    getSettingWithMeta(env.DB, CUSTOM_COOKIE_KEY),
+    getSettingWithMeta(env.DB, VISITOR_COOKIE_KEY),
+    isAuthInitialized(env),
+    listRecentSyncLogs(env.DB, 15),
+    getSetting(env.DB, RETENTION_DAYS_KEY),
+    getSetting(env.DB, LAST_CLEANUP_AT_KEY),
+    getSetting(env.DB, LAST_CLEANUP_DELETED_KEY),
+    getSetting(env.DB, RSS_FEED_TOKEN_KEY),
+    listSubscriptionHealth(env.DB),
+  ]);
+
+  const hasCustomCookie = Boolean(customMeta?.value?.trim());
+  const retentionDays = Math.max(0, Number(retentionRaw ?? 0) || 0);
+  const lastCleanupAtNum = Number(lastCleanupAtRaw ?? 0);
+  const lastCleanupDeleted = Math.max(0, Number(lastCleanupDeletedRaw ?? 0) || 0);
+  const errorSubscriptionCount = subscriptionHealth.filter(
+    (s) => s.status === "error" || s.consecutiveErrors > 0
+  ).length;
+
+  return {
+    hasCustomCookie,
+    cookieSource: hasCustomCookie ? "custom" : "visitor",
+    customCookiePreview: hasCustomCookie ? maskCookiePreview(customMeta?.value ?? null) : null,
+    visitorCookieUpdatedAt: visitorMeta?.updatedAt ?? null,
+    cronSchedule: CRON_SCHEDULE,
+    usesEnvPassword: authState.usesEnvPassword,
+    recentSyncLogs,
+    retentionDays,
+    lastCleanupAt: Number.isFinite(lastCleanupAtNum) && lastCleanupAtNum > 0 ? lastCleanupAtNum : null,
+    lastCleanupDeleted,
+    rssToken: rssTokenRaw?.trim() || null,
+    subscriptionHealth,
+    errorSubscriptionCount,
+  };
+}
 
 const app = new Hono<{ Bindings: AppEnv }>();
 
@@ -152,6 +237,85 @@ app.post("/api/auth/logout", (c) => {
   clearSessionCookie(c);
   return c.json({ ok: true });
 });
+
+async function handlePrivateFeed(
+  c: Context<{ Bindings: AppEnv }>,
+  format: "rss" | "atom"
+) {
+  const token = c.req.param("token")?.trim() ?? "";
+  const storedToken = (await getSetting(c.env.DB, RSS_FEED_TOKEN_KEY))?.trim() ?? "";
+  if (!storedToken || !token || !constantTimeEqual(token, storedToken)) {
+    return c.text("Not Found", 404);
+  }
+
+  const uid = c.req.query("uid")?.trim() || undefined;
+  const groupIdRaw = c.req.query("groupId")?.trim();
+  let groupId: number | "ungrouped" | undefined;
+  if (groupIdRaw === "ungrouped") {
+    groupId = "ungrouped";
+  } else if (groupIdRaw) {
+    const parsedId = Number(groupIdRaw);
+    if (!Number.isSafeInteger(parsedId) || parsedId <= 0) {
+      return c.text("Invalid groupId", 400);
+    }
+    groupId = parsedId;
+  }
+
+  const starredOnly =
+    c.req.query("starredOnly") === "true" || c.req.query("starredOnly") === "1";
+  const originalOnly =
+    c.req.query("originalOnly") === "true" || c.req.query("originalOnly") === "1";
+  const limitRaw = Number(c.req.query("limit") ?? 50);
+  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 100) : 50;
+
+  const [{ posts }, groupObj, subObj] = await Promise.all([
+    listPosts(c.env.DB, {
+      uid,
+      groupId,
+      starredOnly,
+      originalOnly,
+      limit,
+    }),
+    typeof groupId === "number" ? getGroupById(c.env.DB, groupId) : Promise.resolve(null),
+    uid ? getSubscriptionByUid(c.env.DB, uid) : Promise.resolve(null),
+  ]);
+
+  const urlObj = new URL(c.req.url);
+  const siteUrl = urlObj.origin;
+  let title = "微阅 · 全部微博时间线";
+  if (starredOnly) {
+    title = "微阅 · 星标收藏";
+  } else if (subObj) {
+    title = `微阅 · ${subObj.screenName}`;
+  } else if (groupObj) {
+    title = `微阅 · 分组：${groupObj.name}`;
+  } else if (groupId === "ungrouped") {
+    title = "微阅 · 未分组订阅";
+  }
+
+  const meta = {
+    title,
+    description: `${title}（私有 RSS 订阅源）`,
+    siteUrl,
+    selfUrl: c.req.url,
+  };
+
+  const xml = format === "atom" ? renderAtomXml(posts, meta) : renderRssXml(posts, meta);
+  return new Response(xml, {
+    status: 200,
+    headers: {
+      "Content-Type":
+        format === "atom"
+          ? "application/atom+xml; charset=utf-8"
+          : "application/rss+xml; charset=utf-8",
+      "Cache-Control": "private, max-age=300",
+      "X-Robots-Tag": "noindex, nofollow",
+    },
+  });
+}
+
+app.get("/api/feed/:token/rss.xml", (c) => handlePrivateFeed(c, "rss"));
+app.get("/api/feed/:token/atom.xml", (c) => handlePrivateFeed(c, "atom"));
 
 // -----------------------------------------------------------------------------
 // Protected API routes
@@ -381,6 +545,18 @@ api.get("/posts", async (c) => {
 
   const unreadOnly = c.req.query("unreadOnly") === "true" || c.req.query("unreadOnly") === "1";
   const starredOnly = c.req.query("starredOnly") === "true" || c.req.query("starredOnly") === "1";
+  const originalOnly = c.req.query("originalOnly") === "true" || c.req.query("originalOnly") === "1";
+  const mediaOnly = c.req.query("mediaOnly") === "true" || c.req.query("mediaOnly") === "1";
+
+  let since: number | undefined;
+  const daysRaw = Number(c.req.query("days") ?? 0);
+  const sinceRaw = Number(c.req.query("since") ?? 0);
+  if (Number.isFinite(sinceRaw) && sinceRaw > 0) {
+    since = sinceRaw;
+  } else if (Number.isFinite(daysRaw) && daysRaw > 0 && daysRaw <= 3650) {
+    since = Date.now() - daysRaw * 86_400_000;
+  }
+
   const q = c.req.query("q")?.trim() || undefined;
   const cursor = c.req.query("cursor")?.trim() || undefined;
   const limitRaw = Number(c.req.query("limit") ?? 30);
@@ -391,6 +567,9 @@ api.get("/posts", async (c) => {
     groupId,
     unreadOnly,
     starredOnly,
+    originalOnly,
+    mediaOnly,
+    since,
     q,
     cursor,
     limit,
@@ -408,6 +587,59 @@ api.get("/posts/:id", async (c) => {
     return c.json({ error: "未找到该微博" }, 404);
   }
   return c.json({ post });
+});
+
+api.post("/posts/:id/expand", async (c) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id) || id <= 0) {
+    return c.json({ error: "无效的微博 ID" }, 400);
+  }
+  const post = await getPostById(c.env.DB, id);
+  if (!post) {
+    return c.json({ error: "未找到该微博" }, 404);
+  }
+
+  let changed = false;
+  let nextHtml: string | undefined;
+  let nextPlain: string | undefined;
+  let nextRetweeted = post.retweeted;
+
+  if (post.isLongText || post.textPlain.includes("全文")) {
+    const extended = await fetchLongText(post.mid, c.env.DB);
+    if (extended) {
+      nextHtml = sanitizeWeiboHtml(extended);
+      nextPlain = htmlToPlainText(extended);
+      changed = true;
+    }
+  }
+
+  if (
+    post.retweeted &&
+    !post.retweeted.isDeleted &&
+    post.retweeted.mid &&
+    (post.retweeted.isLongText || post.retweeted.textPlain.includes("全文"))
+  ) {
+    const rtExtended = await fetchLongText(post.retweeted.mid, c.env.DB);
+    if (rtExtended) {
+      nextRetweeted = {
+        ...post.retweeted,
+        textHtml: sanitizeWeiboHtml(rtExtended),
+        textPlain: htmlToPlainText(rtExtended),
+      };
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    await updatePostExpandedText(c.env.DB, id, {
+      ...(nextHtml !== undefined ? { textHtml: nextHtml } : {}),
+      ...(nextPlain !== undefined ? { textPlain: nextPlain } : {}),
+      ...(nextRetweeted !== post.retweeted ? { retweeted: nextRetweeted } : {}),
+    });
+  }
+
+  const refreshed = (await getPostById(c.env.DB, id)) ?? post;
+  return c.json({ ok: true, expanded: changed, post: refreshed });
 });
 
 api.patch("/posts/:id/read", async (c) => {
@@ -452,23 +684,7 @@ api.post("/posts/mark-all-read", async (c) => {
 });
 
 api.get("/settings", async (c) => {
-  const [customMeta, visitorMeta, authState, recentSyncLogs] = await Promise.all([
-    getSettingWithMeta(c.env.DB, CUSTOM_COOKIE_KEY),
-    getSettingWithMeta(c.env.DB, VISITOR_COOKIE_KEY),
-    isAuthInitialized(c.env),
-    listRecentSyncLogs(c.env.DB, 15),
-  ]);
-
-  const hasCustomCookie = Boolean(customMeta?.value?.trim());
-  return c.json({
-    hasCustomCookie,
-    cookieSource: hasCustomCookie ? "custom" : "visitor",
-    customCookiePreview: hasCustomCookie ? maskCookiePreview(customMeta?.value ?? null) : null,
-    visitorCookieUpdatedAt: visitorMeta?.updatedAt ?? null,
-    cronSchedule: CRON_SCHEDULE,
-    usesEnvPassword: authState.usesEnvPassword,
-    recentSyncLogs,
-  });
+  return c.json(await buildSettingsDto(c.env));
 });
 
 api.put("/settings", async (c) => {
@@ -491,6 +707,10 @@ api.put("/settings", async (c) => {
     await clearVisitorCookieCache(c.env.DB);
   }
 
+  if (parsed.data.retentionDays !== undefined) {
+    await setSetting(c.env.DB, RETENTION_DAYS_KEY, String(parsed.data.retentionDays));
+  }
+
   if (parsed.data.newPassword) {
     const authState = await isAuthInitialized(c.env);
     if (authState.usesEnvPassword) {
@@ -506,24 +726,206 @@ api.put("/settings", async (c) => {
     await updateStoredPassword(c.env, parsed.data.newPassword);
   }
 
-  const [customMeta, visitorMeta, authState, recentSyncLogs] = await Promise.all([
-    getSettingWithMeta(c.env.DB, CUSTOM_COOKIE_KEY),
-    getSettingWithMeta(c.env.DB, VISITOR_COOKIE_KEY),
-    isAuthInitialized(c.env),
-    listRecentSyncLogs(c.env.DB, 15),
-  ]);
-
-  const hasCustomCookie = Boolean(customMeta?.value?.trim());
   return c.json({
     ok: true,
-    settings: {
-      hasCustomCookie,
-      cookieSource: hasCustomCookie ? "custom" : "visitor",
-      customCookiePreview: hasCustomCookie ? maskCookiePreview(customMeta?.value ?? null) : null,
-      visitorCookieUpdatedAt: visitorMeta?.updatedAt ?? null,
-      cronSchedule: CRON_SCHEDULE,
-      usesEnvPassword: authState.usesEnvPassword,
-      recentSyncLogs,
+    settings: await buildSettingsDto(c.env),
+  });
+});
+
+api.post("/settings/test-cookie", async (c) => {
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = validateTestCookieBody(rawBody);
+  if (!parsed.ok) {
+    return c.json({ error: parsed.error }, 400);
+  }
+  const health = await listSubscriptionHealth(c.env.DB);
+  const testUid = health[0]?.weiboUid ?? "2656274875";
+  const result = await testWeiboCookie(c.env.DB, {
+    candidateCookie: parsed.data.cookie,
+    testUid,
+  });
+  return c.json(result);
+});
+
+api.post("/settings/rss-token", async (c) => {
+  const token = generateRandomHexToken(24);
+  await setSetting(c.env.DB, RSS_FEED_TOKEN_KEY, token);
+  return c.json({
+    ok: true,
+    rssToken: token,
+    settings: await buildSettingsDto(c.env),
+  });
+});
+
+api.delete("/settings/rss-token", async (c) => {
+  await deleteSetting(c.env.DB, RSS_FEED_TOKEN_KEY);
+  return c.json({
+    ok: true,
+    rssToken: null,
+    settings: await buildSettingsDto(c.env),
+  });
+});
+
+api.post("/maintenance/cleanup", async (c) => {
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = validateCleanupBody(rawBody);
+  if (!parsed.ok) {
+    return c.json({ error: parsed.error }, 400);
+  }
+
+  let retentionDays = parsed.data.retentionDays;
+  if (retentionDays === undefined) {
+    const stored = Number((await getSetting(c.env.DB, RETENTION_DAYS_KEY)) ?? 0);
+    retentionDays = Number.isFinite(stored) ? stored : 0;
+  }
+  if (!retentionDays || retentionDays <= 0) {
+    return c.json({ error: "请先选择大于 0 的保留天数后再执行清理" }, 400);
+  }
+
+  const deletedCount = await cleanupOldPosts(c.env.DB, retentionDays);
+  const now = Date.now();
+  await Promise.all([
+    setSetting(c.env.DB, LAST_CLEANUP_AT_KEY, String(now)),
+    setSetting(c.env.DB, LAST_CLEANUP_DELETED_KEY, String(deletedCount)),
+  ]);
+  const remainingPosts = await countAllPosts(c.env.DB);
+
+  return c.json({
+    ok: true,
+    deletedCount,
+    remainingPosts,
+    retentionDays,
+  });
+});
+
+api.get("/export/subscriptions", async (c) => {
+  const data = await listSubscriptionsWithCounts(c.env.DB);
+  const groupNameById = new Map(data.groups.map((g) => [g.id, g.name]));
+  const payload = {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    groups: data.groups.map((g) => ({
+      name: g.name,
+      sortOrder: g.sortOrder,
+    })),
+    subscriptions: data.subscriptions.map((s) => ({
+      weiboUid: s.weiboUid,
+      screenName: s.screenName,
+      groupName: s.groupId !== null ? groupNameById.get(s.groupId) ?? null : null,
+    })),
+  };
+
+  return new Response(JSON.stringify(payload, null, 2), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Disposition": 'attachment; filename="weibo-reader-subscriptions.json"',
+      "Cache-Control": "no-store",
+    },
+  });
+});
+
+api.post("/import/subscriptions", async (c) => {
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = validateImportSubscriptionsBody(rawBody);
+  if (!parsed.ok) {
+    return c.json({ error: parsed.error }, 400);
+  }
+
+  const existingGroups = await listGroupsRaw(c.env.DB);
+  const groupIdByName = new Map(existingGroups.map((g) => [g.name, g.id]));
+  let groupsCreated = 0;
+
+  const neededGroupNames = new Set<string>();
+  for (const g of parsed.data.groups) {
+    neededGroupNames.add(g.name);
+  }
+  for (const s of parsed.data.subscriptions) {
+    if (s.groupName) neededGroupNames.add(s.groupName);
+  }
+
+  for (const name of neededGroupNames) {
+    if (!groupIdByName.has(name)) {
+      const created = await createGroup(c.env.DB, name);
+      groupIdByName.set(created.name, created.id);
+      groupsCreated++;
+    }
+  }
+
+  let subscriptionsAdded = 0;
+  let subscriptionsUpdated = 0;
+  let subscriptionsSkipped = 0;
+
+  for (const item of parsed.data.subscriptions) {
+    const targetGroupId = item.groupName ? groupIdByName.get(item.groupName) ?? null : null;
+    const existing = await getSubscriptionByUid(c.env.DB, item.weiboUid);
+    if (existing) {
+      if (targetGroupId !== null && existing.groupId === null) {
+        await setSubscriptionGroup(c.env.DB, item.weiboUid, targetGroupId);
+        subscriptionsUpdated++;
+      } else {
+        subscriptionsSkipped++;
+      }
+      continue;
+    }
+
+    await upsertSubscription(c.env.DB, {
+      weiboUid: item.weiboUid,
+      groupId: targetGroupId,
+      containerId: `107603${item.weiboUid}`,
+      screenName: item.screenName ?? `用户 ${item.weiboUid}`,
+      avatarUrl: null,
+      description: null,
+      verified: false,
+      verifiedReason: null,
+      followersCount: null,
+    });
+    subscriptionsAdded++;
+  }
+
+  return c.json({
+    ok: true,
+    groupsCreated,
+    subscriptionsAdded,
+    subscriptionsUpdated,
+    subscriptionsSkipped,
+  });
+});
+
+api.get("/export/starred", async (c) => {
+  const format = c.req.query("format")?.toLowerCase() === "json" ? "json" : "markdown";
+  const posts = await listAllStarredPosts(c.env.DB, 1000);
+
+  if (format === "json") {
+    return new Response(
+      JSON.stringify(
+        {
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          count: posts.length,
+          posts,
+        },
+        null,
+        2
+      ),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="weibo-reader-starred.json"',
+          "Cache-Control": "no-store",
+        },
+      }
+    );
+  }
+
+  const md = renderStarredMarkdown(posts);
+  return new Response(md, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "Content-Disposition": 'attachment; filename="weibo-reader-starred.md"',
+      "Cache-Control": "no-store",
     },
   });
 });
@@ -633,6 +1035,26 @@ async function runScheduledSync(controller: ScheduledController, env: AppEnv): P
       triggerType: "cron",
       maxBatch: 8,
     });
+
+    const retentionRaw = await getSetting(env.DB, RETENTION_DAYS_KEY);
+    const retentionDays = Math.max(0, Number(retentionRaw ?? 0) || 0);
+    if (retentionDays > 0) {
+      const deletedCount = await cleanupOldPosts(env.DB, retentionDays);
+      if (deletedCount > 0) {
+        const now = Date.now();
+        await Promise.all([
+          setSetting(env.DB, LAST_CLEANUP_AT_KEY, String(now)),
+          setSetting(env.DB, LAST_CLEANUP_DELETED_KEY, String(deletedCount)),
+        ]);
+        console.log(
+          JSON.stringify({
+            message: "cron auto-cleanup completed",
+            retentionDays,
+            deletedCount,
+          })
+        );
+      }
+    }
   } catch (err) {
     console.error(
       JSON.stringify({

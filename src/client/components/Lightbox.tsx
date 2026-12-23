@@ -1,5 +1,5 @@
-import { useEffect, useRef, type TouchEvent } from "react";
-import { ChevronLeft, ChevronRight, ExternalLink, X } from "lucide-react";
+import { useEffect, useRef, useState, type TouchEvent } from "react";
+import { ChevronLeft, ChevronRight, ExternalLink, Play, X } from "lucide-react";
 import type { MediaItem } from "../../shared/types";
 import { proxyMediaUrl } from "../api";
 
@@ -13,6 +13,11 @@ interface LightboxProps {
 export function Lightbox({ items, index, onChangeIndex, onClose }: LightboxProps) {
   const current = items[index];
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const [playLive, setPlayLive] = useState(false);
+
+  useEffect(() => {
+    setPlayLive(false);
+  }, [index, items]);
 
   useEffect(() => {
     function handleKey(e: KeyboardEvent) {
@@ -31,6 +36,8 @@ export function Lightbox({ items, index, onChangeIndex, onClose }: LightboxProps
   if (!current) return null;
 
   const proxiedLarge = proxyMediaUrl(current.largeUrl);
+  const hasLiveVideo = current.type === "livephoto" && Boolean(current.videoUrl);
+  const proxiedLiveVideo = hasLiveVideo ? proxyMediaUrl(current.videoUrl) : "";
 
   function handleTouchStart(e: TouchEvent) {
     if (e.touches.length !== 1) return;
@@ -68,6 +75,20 @@ export function Lightbox({ items, index, onChangeIndex, onClose }: LightboxProps
           {index + 1} / {items.length}
         </span>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {hasLiveVideo && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{
+                color: "#EBE9E4",
+                background: playLive ? "var(--accent)" : "rgba(255,255,255,0.14)",
+              }}
+              onClick={() => setPlayLive((v) => !v)}
+            >
+              <Play size={12} />
+              <span>{playLive ? "静态图" : "实况"}</span>
+            </button>
+          )}
           <a
             href={proxiedLarge}
             target="_blank"
@@ -111,12 +132,27 @@ export function Lightbox({ items, index, onChangeIndex, onClose }: LightboxProps
           </button>
         )}
 
-        <img
-          src={proxiedLarge}
-          alt=""
-          className="lightbox-img"
-          onClick={(e) => e.stopPropagation()}
-        />
+        {playLive && proxiedLiveVideo ? (
+          <video
+            src={proxiedLiveVideo}
+            poster={proxiedLarge}
+            className="lightbox-img"
+            autoPlay
+            loop
+            muted
+            playsInline
+            controls
+            onClick={(e) => e.stopPropagation()}
+            onError={() => setPlayLive(false)}
+          />
+        ) : (
+          <img
+            src={proxiedLarge}
+            alt=""
+            className="lightbox-img"
+            onClick={(e) => e.stopPropagation()}
+          />
+        )}
 
         {items.length > 1 && (
           <button
@@ -136,3 +172,4 @@ export function Lightbox({ items, index, onChangeIndex, onClose }: LightboxProps
     </div>
   );
 }
+

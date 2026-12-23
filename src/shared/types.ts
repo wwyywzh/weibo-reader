@@ -129,6 +129,40 @@ export interface AuthStatusDto {
   usesEnvPassword: boolean;
 }
 
+export interface SubscriptionHealthDto {
+  weiboUid: string;
+  screenName: string;
+  status: "active" | "paused" | "error";
+  lastFetchedAt: number | null;
+  consecutiveErrors: number;
+  lastError: string | null;
+  totalCount: number;
+}
+
+export interface CookieTestResultDto {
+  ok: boolean;
+  source: "custom" | "visitor";
+  testedUid: string;
+  screenName?: string;
+  latencyMs: number;
+  message: string;
+}
+
+export interface CleanupResultDto {
+  ok: boolean;
+  deletedCount: number;
+  remainingPosts: number;
+  retentionDays: number;
+}
+
+export interface ImportSubscriptionsResultDto {
+  ok: boolean;
+  groupsCreated: number;
+  subscriptionsAdded: number;
+  subscriptionsUpdated: number;
+  subscriptionsSkipped: number;
+}
+
 export interface SettingsDto {
   hasCustomCookie: boolean;
   cookieSource: "custom" | "visitor";
@@ -137,6 +171,12 @@ export interface SettingsDto {
   cronSchedule: string;
   usesEnvPassword: boolean;
   recentSyncLogs: SyncLogDto[];
+  retentionDays: number;
+  lastCleanupAt: number | null;
+  lastCleanupDeleted: number;
+  rssToken: string | null;
+  subscriptionHealth: SubscriptionHealthDto[];
+  errorSubscriptionCount: number;
 }
 
 export interface SyncResultDto {
@@ -146,3 +186,4 @@ export interface SyncResultDto {
   errors: Array<{ uid: string; name?: string; error: string }>;
   skippedLocked?: boolean;
 }
+

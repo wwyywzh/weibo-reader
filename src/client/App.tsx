@@ -48,6 +48,9 @@ export function App() {
   const [unreadOnlyToggle, setUnreadOnlyToggle] = useState(false);
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [originalOnly, setOriginalOnly] = useState(false);
+  const [mediaOnly, setMediaOnly] = useState(false);
+  const [daysFilter, setDaysFilter] = useState(0);
 
   const [posts, setPosts] = useState<PostDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -55,6 +58,7 @@ export function App() {
   const [loadingPosts, setLoadingPosts] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [selectedPostId, setSelectedPostId] = useState<number | null>(null);
+  const [expandingPostId, setExpandingPostId] = useState<number | null>(null);
 
   const [syncingAll, setSyncingAll] = useState(false);
   const [refreshingUid, setRefreshingUid] = useState<string | null>(null);
@@ -222,6 +226,9 @@ export function App() {
           groupId: activeGroupId,
           unreadOnly: effectiveUnreadOnly,
           starredOnly: isStarredView,
+          originalOnly: originalOnly || undefined,
+          mediaOnly: mediaOnly || undefined,
+          days: daysFilter > 0 ? daysFilter : undefined,
           q: debouncedQuery || undefined,
           cursor: append ? options?.cursor : undefined,
           limit: 30,
@@ -248,7 +255,17 @@ export function App() {
         }
       }
     },
-    [activeGroupId, activeUid, debouncedQuery, effectiveUnreadOnly, isStarredView, notify]
+    [
+      activeGroupId,
+      activeUid,
+      daysFilter,
+      debouncedQuery,
+      effectiveUnreadOnly,
+      isStarredView,
+      mediaOnly,
+      notify,
+      originalOnly,
+    ]
   );
 
   useEffect(() => {
@@ -611,6 +628,23 @@ export function App() {
               ? "未分组"
               : selectedSub?.screenName ?? "博主动态";
 
+  const handleExpandPost = useCallback(
+    async (post: PostDto) => {
+      if (expandingPostId !== null) return;
+      setExpandingPostId(post.id);
+      try {
+        const res = await api.expandPost(post.id);
+        setPosts((prev) => prev.map((p) => (p.id === post.id ? res.post : p)));
+        notify(res.expanded ? "已加载完整长文内容" : "当前已是最新全文或暂无法展开");
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "拉取长文失败", true);
+      } finally {
+        setExpandingPostId(null);
+      }
+    },
+    [expandingPostId, notify]
+  );
+
   const handleViewChange = (view: SelectedView) => {
     setSelectedView(view);
     if (mobileReaderOpen) {
@@ -660,6 +694,9 @@ export function App() {
           lockUnreadFilter={selectedView.type === "unread"}
           isStarredView={isStarredView}
           searchQuery={searchInput}
+          originalOnly={originalOnly}
+          mediaOnly={mediaOnly}
+          daysFilter={daysFilter}
           syncErrorBanner={
             selectedSub?.status === "error" ? selectedSub.lastError : null
           }
@@ -670,6 +707,14 @@ export function App() {
           onOpenMenu={() => setSidebarOpen(true)}
           onToggleUnreadOnly={setUnreadOnlyToggle}
           onSearchChange={setSearchInput}
+          onToggleOriginalOnly={setOriginalOnly}
+          onToggleMediaOnly={setMediaOnly}
+          onDaysFilterChange={setDaysFilter}
+          onResetFilters={() => {
+            setOriginalOnly(false);
+            setMediaOnly(false);
+            setDaysFilter(0);
+          }}
           onMarkAllRead={() => void handleMarkAllRead()}
           onSync={() => {
             if (activeUid) {
@@ -691,6 +736,7 @@ export function App() {
           hasSubscriptions={subscriptions.length > 0}
           canPrev={selectedPostIndex > 0}
           canNext={selectedPostIndex >= 0 && selectedPostIndex < posts.length - 1}
+          expandingPostId={expandingPostId}
           quickAddingUid={quickAddingUid}
           onBackMobile={closeMobileReader}
           onToggleRead={() => {
@@ -703,6 +749,7 @@ export function App() {
               void updatePostStarState(selectedPost, !selectedPost.isStarred);
             }
           }}
+          onExpandPost={(post) => void handleExpandPost(post)}
           onPrev={() => {
             if (selectedPostIndex > 0) handleSelectPost(posts[selectedPostIndex - 1]);
           }}
@@ -778,9 +825,15 @@ export function App() {
 
       {showSettingsModal && (
         <SettingsModal
+          groups={groups}
+          subscriptions={subscriptions}
           canInstallPwa={deferredInstallPrompt !== null}
           isStandalone={isStandalone}
           onInstallPwa={handleInstallPwa}
+          onRefreshSubscription={handleRefreshOne}
+          onDataChanged={async () => {
+            await Promise.all([loadSubscriptions(), loadPosts({ append: false })]);
+          }}
           onClose={() => setShowSettingsModal(false)}
           onLoggedOut={() => {
             setShowSettingsModal(false);

@@ -1,4 +1,6 @@
+import { useEffect, useState } from "react";
 import {
+  AlertCircle,
   ArrowLeft,
   BadgeCheck,
   ChevronDown,
@@ -8,6 +10,8 @@ import {
   EyeOff,
   FileText,
   Heart,
+  Loader2,
+  Maximize2,
   MessageCircle,
   PlayCircle,
   Plus,
@@ -61,21 +65,41 @@ function MediaGallery({ media, onOpenLightbox }: MediaGalleryProps) {
 }
 
 function PageInfoCard({ info }: { info: PageInfo }) {
+  const [videoFailed, setVideoFailed] = useState(false);
+
+  useEffect(() => {
+    setVideoFailed(false);
+  }, [info.videoHdUrl, info.videoUrl, info.url]);
+
   if (info.type === "video") {
     const streamUrl = info.videoHdUrl || info.videoUrl;
-    if (streamUrl) {
+    if (streamUrl && !videoFailed) {
       return (
         <div className="page-card">
           <video
             className="page-card-video"
             controls
+            playsInline
             preload="metadata"
             poster={info.picUrl ? proxyMediaUrl(info.picUrl) : undefined}
             src={proxyMediaUrl(streamUrl)}
+            onError={() => setVideoFailed(true)}
           />
-          {info.title && (
-            <div style={{ padding: "10px 12px", fontSize: 13, fontWeight: 550 }}>
-              {info.title}
+          {(info.title || info.url) && (
+            <div className="page-card-video-footer">
+              <span className="page-card-video-title">
+                {info.title || "视频内容"}
+              </span>
+              {info.url && (
+                <a
+                  href={info.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="page-card-video-ext"
+                >
+                  原链接 ↗
+                </a>
+              )}
             </div>
           )}
         </div>
@@ -106,7 +130,9 @@ function PageInfoCard({ info }: { info: PageInfo }) {
           )}
           <div className="page-card-info">
             <span className="page-card-title">{info.title || "视频内容"}</span>
-            <span className="page-card-subtitle">点击前往微博观看视频 ↗</span>
+            <span className="page-card-subtitle">
+              {videoFailed ? "内嵌播放受限，点击前往微博观看视频 ↗" : "点击前往微博观看视频 ↗"}
+            </span>
           </div>
         </a>
       </div>
@@ -152,10 +178,12 @@ interface PostReaderProps {
   hasSubscriptions: boolean;
   canPrev: boolean;
   canNext: boolean;
+  expandingPostId: number | null;
   quickAddingUid: string | null;
   onBackMobile: () => void;
   onToggleRead: () => void;
   onToggleStar: () => void;
+  onExpandPost: (post: PostDto) => void;
   onPrev: () => void;
   onNext: () => void;
   onOpenLightbox: (items: MediaItem[], index: number) => void;
@@ -168,10 +196,12 @@ export function PostReader({
   hasSubscriptions,
   canPrev,
   canNext,
+  expandingPostId,
   quickAddingUid,
   onBackMobile,
   onToggleRead,
   onToggleStar,
+  onExpandPost,
   onPrev,
   onNext,
   onOpenLightbox,
@@ -347,6 +377,30 @@ export function PostReader({
             dangerouslySetInnerHTML={{ __html: post.textHtml }}
           />
 
+          {(post.isLongText ||
+            post.textPlain.includes("全文") ||
+            Boolean(
+              post.retweeted &&
+                !post.retweeted.isDeleted &&
+                (post.retweeted.isLongText || post.retweeted.textPlain.includes("全文"))
+            )) && (
+            <div className="reader-expand-row">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={expandingPostId === post.id}
+                onClick={() => onExpandPost(post)}
+              >
+                {expandingPostId === post.id ? (
+                  <Loader2 size={13} className="spin" />
+                ) : (
+                  <Maximize2 size={13} />
+                )}
+                <span>{expandingPostId === post.id ? "正在拉取完整长文…" : "获取完整长文"}</span>
+              </button>
+            </div>
+          )}
+
           <MediaGallery media={post.media} onOpenLightbox={onOpenLightbox} />
 
           {post.pageInfo && <PageInfoCard info={post.pageInfo} />}
@@ -363,7 +417,7 @@ export function PostReader({
                       {formatFullDateTime(post.retweeted.publishedAt)}
                     </span>
                   )}
-                  {post.retweeted.originalUrl && (
+                  {post.retweeted.originalUrl && !post.retweeted.isDeleted && (
                     <a
                       href={post.retweeted.originalUrl}
                       target="_blank"
@@ -378,7 +432,10 @@ export function PostReader({
 
               {post.retweeted.isDeleted ? (
                 <div className="retweet-deleted">
-                  {post.retweeted.textPlain || "该原微博已删除或暂不可见"}
+                  <AlertCircle size={15} style={{ flexShrink: 0 }} />
+                  <span>
+                    {post.retweeted.textPlain || "该原微博已被作者删除、设为仅自己可见或暂不可查看"}
+                  </span>
                 </div>
               ) : (
                 <>

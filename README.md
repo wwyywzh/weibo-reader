@@ -12,6 +12,12 @@
 - **手机端优化**：适配安全区域（`viewport-fit=cover`）、移动端底部导航栏（全部 / 未读 / 收藏 / 订阅）、阅读器底部操作栏、返回键历史栈适配以及图片灯箱左右滑动切换。
 - **PWA 支持**：提供 Web App Manifest、Service Worker（核心静态资源预缓存，API 请求直连网络）及多尺寸图标，支持安装到手机或桌面主屏幕。
 - **媒体代理**：内置 `/api/media/proxy` 代理微博图片并启用边缘缓存。
+- **全文搜索与条件筛选**：支持空格分隔多关键词 AND 搜索（覆盖正文、转发内容与博主昵称），支持「仅原创」「含图/视频」与时间范围（24 小时 / 7 天 / 30 天）组合筛选。
+- **数据自动清理策略**：可在设置中配置历史微博保留天数（默认永久保留，支持 7–3650 天），仅清理已读且未收藏的旧微博，支持定时任务自动执行与手动一键清理。
+- **抓取健康监控与 Cookie 测试**：支持在保存前测试 Cookie 有效性，并在设置中查看每个订阅源的健康状态、最近抓取时间、连续错误次数与一键重试。
+- **多媒体体验补全**：支持按需展开长文全文、Live Photo 灯箱内联动态播放切换、视频内联播放与失败回退外链，以及转发原博删除/不可见的友好提示。
+- **导入导出**：支持订阅与分组配置的 JSON 导出/导入（自动合并新建分组与未分组订阅），支持星标收藏导出为 Markdown 或 JSON。
+- **私有 RSS / Atom 输出**：支持生成/轮换/关闭独立私有 Token，输出标准 RSS 2.0 与 Atom 1.0 订阅源（支持按分组、单博主、仅收藏、仅原创筛选），供第三方 RSS 客户端订阅。
 
 ## 技术栈
 
@@ -27,7 +33,8 @@ weibo-reader/
 ├── index.html               # HTML 入口（含 PWA meta 与主题初始化）
 ├── migrations/
 │   ├── 0001_init.sql        # 初始表结构（订阅、微博、设置等）
-│   └── 0002_groups_and_stars.sql  # 分组与星标收藏迁移
+│   ├── 0002_groups_and_stars.sql  # 分组与星标收藏迁移
+│   └── 0003_phase3.sql      # 筛选与自动清理复合索引迁移
 ├── public/
 │   ├── _headers             # 静态资源缓存响应头
 │   ├── icons/               # PWA 图标（180 / 192 / 512 / maskable）
@@ -36,7 +43,7 @@ weibo-reader/
 ├── src/
 │   ├── client/              # 前端三栏 UI、组件、样式与 API 封装
 │   ├── shared/types.ts      # 前后端共享类型定义
-│   └── worker/              # Hono API、鉴权、D1 查询与微博抓取同步
+│   └── worker/              # Hono API、鉴权、D1 查询、RSS/Atom 生成与微博抓取同步
 ├── package.json
 ├── tsconfig*.json
 └── vite.config.ts
@@ -66,7 +73,7 @@ npm run deploy            # 部署到 Cloudflare Workers
 如果部署到你自己的 Cloudflare 账号，请按以下顺序操作：
 
 1. **创建 D1 数据库**，并将生成的 `id` 和 `name` 填入 `cloudflare.config.ts` 中的 `env.DB` 以及 `package.json` 的 `db:migrate:local` 命令。
-2. **执行远端数据库迁移**：将 `migrations/0001_init.sql` 与 `migrations/0002_groups_and_stars.sql` 应用到你的 D1 数据库。
+2. **执行远端数据库迁移**：依次将 `migrations/0001_init.sql`、`migrations/0002_groups_and_stars.sql` 与 `migrations/0003_phase3.sql` 应用到你的 D1 数据库。
 3. **配置 Secret**：在 Cloudflare Worker 中设置 `SESSION_SECRET`（用于签发登录会话）。
 4. **部署**：运行 `npm run deploy`，并根据需要绑定自定义域名。
 
@@ -74,15 +81,16 @@ npm run deploy            # 部署到 Cloudflare Workers
 
 ## 主要 API 接口
 
-除 `/api/health` 与 `/api/auth/*` 外，其余 `/api/*` 接口均需要登录会话：
+除 `/api/health`、`/api/auth/*` 与带私有 Token 的 `/api/feed/:token/*` 外，其余 `/api/*` 接口均需要登录会话：
 
 | 分类 | 接口 |
 | --- | --- |
 | 健康检查与认证 | `GET /api/health`、`GET /api/auth/status`、`POST /api/auth/setup`、`POST /api/auth/login`、`POST /api/auth/logout` |
 | 分组管理 | `GET /api/groups`、`POST /api/groups`、`PATCH /api/groups/:id`、`DELETE /api/groups/:id` |
 | 订阅与同步 | `GET /api/subscriptions`、`POST /api/subscriptions`、`PATCH /api/subscriptions/:uid`、`DELETE /api/subscriptions/:uid`、`POST /api/subscriptions/:uid/refresh`、`POST /api/subscriptions/:uid/mark-all-read`、`POST /api/sync` |
-| 微博与收藏 | `GET /api/posts`、`GET /api/posts/:id`、`PATCH /api/posts/:id/read`、`PATCH /api/posts/:id/star`、`POST /api/posts/mark-all-read` |
-| 设置与媒体 | `GET /api/settings`、`PUT /api/settings`、`GET /api/media/proxy` |
+| 微博与收藏 | `GET /api/posts`（支持 `q`、`originalOnly`、`mediaOnly`、`days`）、`GET /api/posts/:id`、`POST /api/posts/:id/expand`、`PATCH /api/posts/:id/read`、`PATCH /api/posts/:id/star`、`POST /api/posts/mark-all-read` |
+| 设置、维护与媒体 | `GET /api/settings`、`PUT /api/settings`、`POST /api/settings/test-cookie`、`POST/DELETE /api/settings/rss-token`、`POST /api/maintenance/cleanup`、`GET /api/media/proxy` |
+| 导入导出与订阅源 | `GET /api/export/subscriptions`、`POST /api/import/subscriptions`、`GET /api/export/starred`、`GET /api/feed/:token/rss.xml`、`GET /api/feed/:token/atom.xml` |
 
 ## 常用快捷键
 

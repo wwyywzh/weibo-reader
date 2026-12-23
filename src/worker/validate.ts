@@ -178,6 +178,7 @@ export interface UpdateSettingsData {
   clearVisitorCache?: boolean;
   currentPassword?: string;
   newPassword?: string;
+  retentionDays?: number;
 }
 
 export function validateUpdateSettingsBody(
@@ -228,5 +229,123 @@ export function validateUpdateSettingsBody(
     data.newPassword = raw.newPassword;
   }
 
+  if (raw.retentionDays !== undefined) {
+    if (
+      typeof raw.retentionDays !== "number" ||
+      !Number.isSafeInteger(raw.retentionDays) ||
+      (raw.retentionDays !== 0 && (raw.retentionDays < 7 || raw.retentionDays > 3650))
+    ) {
+      return { ok: false, error: "数据保留天数必须为 0（永久保留）或 7~3650 之间的整数" };
+    }
+    data.retentionDays = raw.retentionDays;
+  }
+
   return { ok: true, data };
 }
+
+export function validateTestCookieBody(
+  raw: unknown
+): ValidationResult<{ cookie?: string }> {
+  if (raw === null || raw === undefined) {
+    return { ok: true, data: {} };
+  }
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: "参数无效" };
+  }
+  if (raw.cookie === undefined || raw.cookie === null) {
+    return { ok: true, data: {} };
+  }
+  if (typeof raw.cookie !== "string" || raw.cookie.length > 8000) {
+    return { ok: false, error: "Cookie 参数无效" };
+  }
+  const trimmed = raw.cookie.trim();
+  return { ok: true, data: trimmed ? { cookie: trimmed } : {} };
+}
+
+export function validateCleanupBody(
+  raw: unknown
+): ValidationResult<{ retentionDays?: number }> {
+  if (raw === null || raw === undefined) {
+    return { ok: true, data: {} };
+  }
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: "参数无效" };
+  }
+  if (raw.retentionDays === undefined) {
+    return { ok: true, data: {} };
+  }
+  if (
+    typeof raw.retentionDays !== "number" ||
+    !Number.isSafeInteger(raw.retentionDays) ||
+    raw.retentionDays < 1 ||
+    raw.retentionDays > 3650
+  ) {
+    return { ok: false, error: "清理天数必须是 1~3650 之间的整数" };
+  }
+  return { ok: true, data: { retentionDays: raw.retentionDays } };
+}
+
+export interface ImportSubscriptionsPayload {
+  groups: Array<{ name: string; sortOrder?: number }>;
+  subscriptions: Array<{
+    weiboUid: string;
+    screenName?: string;
+    groupName?: string | null;
+  }>;
+}
+
+export function validateImportSubscriptionsBody(
+  raw: unknown
+): ValidationResult<ImportSubscriptionsPayload> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: "导入文件格式无效（需为 JSON 对象）" };
+  }
+  if (!Array.isArray(raw.subscriptions)) {
+    return { ok: false, error: "导入文件缺少 subscriptions 数组" };
+  }
+  if (raw.subscriptions.length > 200) {
+    return { ok: false, error: "单次最多导入 200 个订阅" };
+  }
+
+  const groups: Array<{ name: string; sortOrder?: number }> = [];
+  if (Array.isArray(raw.groups)) {
+    for (const item of raw.groups.slice(0, 100)) {
+      if (!isPlainObject(item) || typeof item.name !== "string") continue;
+      const name = item.name.trim();
+      if (!name || name.length > 30) continue;
+      const sortOrder =
+        typeof item.sortOrder === "number" && Number.isSafeInteger(item.sortOrder)
+          ? item.sortOrder
+          : undefined;
+      groups.push({ name, sortOrder });
+    }
+  }
+
+  const subscriptions: ImportSubscriptionsPayload["subscriptions"] = [];
+  for (const item of raw.subscriptions) {
+    if (!isPlainObject(item)) continue;
+    const uidRaw =
+      typeof item.weiboUid === "string"
+        ? item.weiboUid.trim()
+        : typeof item.weiboUid === "number"
+          ? String(item.weiboUid)
+          : "";
+    if (!/^\d{5,15}$/.test(uidRaw)) continue;
+    const screenName =
+      typeof item.screenName === "string" && item.screenName.trim()
+        ? item.screenName.trim().slice(0, 60)
+        : undefined;
+    const groupName =
+      typeof item.groupName === "string" && item.groupName.trim()
+        ? item.groupName.trim().slice(0, 30)
+        : null;
+    subscriptions.push({ weiboUid: uidRaw, screenName, groupName });
+  }
+
+  if (subscriptions.length === 0 && groups.length === 0) {
+    return { ok: false, error: "导入文件中没有有效的订阅或分组记录" };
+  }
+
+  return { ok: true, data: { groups, subscriptions } };
+}
+

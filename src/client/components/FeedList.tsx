@@ -31,6 +31,9 @@ interface FeedListProps {
   lockUnreadFilter: boolean;
   isStarredView: boolean;
   searchQuery: string;
+  originalOnly: boolean;
+  mediaOnly: boolean;
+  daysFilter: number;
   syncErrorBanner: string | null;
   syncing: boolean;
   selectedView: SelectedView;
@@ -39,6 +42,10 @@ interface FeedListProps {
   onOpenMenu: () => void;
   onToggleUnreadOnly: (unreadOnly: boolean) => void;
   onSearchChange: (q: string) => void;
+  onToggleOriginalOnly: (next: boolean) => void;
+  onToggleMediaOnly: (next: boolean) => void;
+  onDaysFilterChange: (days: number) => void;
+  onResetFilters: () => void;
   onMarkAllRead: () => void;
   onSync: () => void;
   onSelectPost: (post: PostDto) => void;
@@ -59,6 +66,9 @@ export function FeedList({
   lockUnreadFilter,
   isStarredView,
   searchQuery,
+  originalOnly,
+  mediaOnly,
+  daysFilter,
   syncErrorBanner,
   syncing,
   selectedView,
@@ -67,6 +77,10 @@ export function FeedList({
   onOpenMenu,
   onToggleUnreadOnly,
   onSearchChange,
+  onToggleOriginalOnly,
+  onToggleMediaOnly,
+  onDaysFilterChange,
+  onResetFilters,
   onMarkAllRead,
   onSync,
   onSelectPost,
@@ -75,6 +89,7 @@ export function FeedList({
   onLoadMore,
 }: FeedListProps) {
   const hasUnreadInList = posts.some((p) => !p.isRead);
+  const hasActiveFilters = originalOnly || mediaOnly || daysFilter > 0;
 
   return (
     <section className="list-panel" aria-label="微博列表">
@@ -149,7 +164,7 @@ export function FeedList({
               className="search-input"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="搜索已抓取正文…"
+              placeholder="搜索正文/转发（空格多词）…"
               aria-label="搜索微博正文"
             />
             {searchQuery && (
@@ -163,6 +178,49 @@ export function FeedList({
               </button>
             )}
           </div>
+        </div>
+
+        <div className="filter-chips-row" role="group" aria-label="条件筛选">
+          <button
+            id="filter-original-only"
+            type="button"
+            className={`filter-chip ${originalOnly ? "active" : ""}`}
+            aria-pressed={originalOnly}
+            onClick={() => onToggleOriginalOnly(!originalOnly)}
+          >
+            仅原创
+          </button>
+          <button
+            id="filter-media-only"
+            type="button"
+            className={`filter-chip ${mediaOnly ? "active" : ""}`}
+            aria-pressed={mediaOnly}
+            onClick={() => onToggleMediaOnly(!mediaOnly)}
+          >
+            <ImageIcon size={11} />
+            <span>含图/视频</span>
+          </button>
+          <select
+            id="filter-days-select"
+            className={`filter-chip filter-select ${daysFilter > 0 ? "active" : ""}`}
+            aria-label="时间范围筛选"
+            value={daysFilter}
+            onChange={(e) => onDaysFilterChange(Number(e.target.value))}
+          >
+            <option value={0}>全部时间</option>
+            <option value={1}>近 24 小时</option>
+            <option value={7}>近 7 天</option>
+            <option value={30}>近 30 天</option>
+          </select>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              className="filter-chip filter-chip-reset"
+              onClick={onResetFilters}
+            >
+              重置
+            </button>
+          )}
         </div>
       </header>
 
@@ -181,7 +239,7 @@ export function FeedList({
         ) : posts.length === 0 ? (
           <div className="empty-state" style={{ height: 300 }}>
             <h3>
-              {searchQuery
+              {searchQuery || hasActiveFilters
                 ? "没有匹配的微博"
                 : isStarredView
                   ? "暂无星标收藏"
@@ -190,8 +248,8 @@ export function FeedList({
                     : "暂无微博内容"}
             </h3>
             <p>
-              {searchQuery
-                ? "试试换个关键词，或者清空搜索查看全部内容。"
+              {searchQuery || hasActiveFilters
+                ? "试试放宽筛选条件、更换关键词，或清空筛选查看全部内容。"
                 : isStarredView
                   ? "点击微博上的星标按钮（或按 s 键）即可收藏重要动态，跨设备同步保存。"
                   : unreadOnly

@@ -1,6 +1,9 @@
 import type {
   AuthStatusDto,
+  CleanupResultDto,
+  CookieTestResultDto,
   GroupDto,
+  ImportSubscriptionsResultDto,
   PostDto,
   PostsResponse,
   SettingsDto,
@@ -125,6 +128,9 @@ export const api = {
     groupId?: number | "ungrouped";
     unreadOnly?: boolean;
     starredOnly?: boolean;
+    originalOnly?: boolean;
+    mediaOnly?: boolean;
+    days?: number;
     q?: string;
     cursor?: string;
     limit?: number;
@@ -134,12 +140,20 @@ export const api = {
     if (params.groupId !== undefined) qs.set("groupId", String(params.groupId));
     if (params.unreadOnly) qs.set("unreadOnly", "true");
     if (params.starredOnly) qs.set("starredOnly", "true");
+    if (params.originalOnly) qs.set("originalOnly", "true");
+    if (params.mediaOnly) qs.set("mediaOnly", "true");
+    if (params.days && params.days > 0) qs.set("days", String(params.days));
     if (params.q) qs.set("q", params.q);
     if (params.cursor) qs.set("cursor", params.cursor);
     if (params.limit) qs.set("limit", String(params.limit));
     return requestJson<PostsResponse>(`/api/posts?${qs.toString()}`);
   },
   getPost: (id: number) => requestJson<{ post: PostDto }>(`/api/posts/${id}`),
+  expandPost: (id: number) =>
+    requestJson<{ ok: boolean; expanded: boolean; post: PostDto }>(
+      `/api/posts/${id}/expand`,
+      { method: "POST" }
+    ),
   setPostRead: (id: number, isRead: boolean) =>
     requestJson<{ ok: boolean; isRead: boolean }>(`/api/posts/${id}/read`, {
       method: "PATCH",
@@ -169,9 +183,36 @@ export const api = {
     clearVisitorCache?: boolean;
     currentPassword?: string;
     newPassword?: string;
+    retentionDays?: number;
   }) =>
     requestJson<{ ok: boolean; settings: SettingsDto }>("/api/settings", {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  testCookie: (cookie?: string) =>
+    requestJson<CookieTestResultDto>("/api/settings/test-cookie", {
+      method: "POST",
+      body: JSON.stringify(cookie ? { cookie } : {}),
+    }),
+  generateRssToken: () =>
+    requestJson<{ ok: boolean; rssToken: string; settings: SettingsDto }>(
+      "/api/settings/rss-token",
+      { method: "POST" }
+    ),
+  deleteRssToken: () =>
+    requestJson<{ ok: boolean; rssToken: null; settings: SettingsDto }>(
+      "/api/settings/rss-token",
+      { method: "DELETE" }
+    ),
+  runCleanup: (retentionDays?: number) =>
+    requestJson<CleanupResultDto>("/api/maintenance/cleanup", {
+      method: "POST",
+      body: JSON.stringify(retentionDays !== undefined ? { retentionDays } : {}),
+    }),
+  importSubscriptions: (payload: unknown) =>
+    requestJson<ImportSubscriptionsResultDto>("/api/import/subscriptions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };
+

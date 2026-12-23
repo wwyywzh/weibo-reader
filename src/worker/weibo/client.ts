@@ -1,4 +1,9 @@
-import type { MediaItem, PageInfo, RetweetedPost } from "../../shared/types";
+import type {
+  CookieTestResultDto,
+  MediaItem,
+  PageInfo,
+  RetweetedPost,
+} from "../../shared/types";
 import type { NewPostRecord, UpsertSubscriptionInput } from "../db/queries";
 import { DEFAULT_UA, getWeiboCookie } from "./cookie";
 import { htmlToPlainText, parseWeiboDate, sanitizeWeiboHtml } from "./sanitize";
@@ -68,6 +73,7 @@ interface WeiboMblogRaw {
   user?: WeiboUserRaw | null;
   retweeted_status?: WeiboMblogRaw;
   deleted?: string | number;
+  visible?: { type?: number };
 }
 
 interface ContainerIndexResponse {
@@ -357,11 +363,15 @@ function parseRetweeted(
   fullTextOverride?: string | null
 ): RetweetedPost | null {
   if (!raw) return null;
-  const isDeleted =
-    !raw.user || raw.deleted === "1" || raw.deleted === 1;
   const rawText = fullTextOverride ?? raw.text ?? "";
   const textHtml = sanitizeWeiboHtml(rawText);
   const textPlain = htmlToPlainText(rawText);
+  const isDeleted =
+    !raw.user ||
+    raw.deleted === "1" ||
+    raw.deleted === 1 ||
+    raw.visible?.type === 1 ||
+    (!raw.user && /已删除|暂不可见|无法查看|抱歉/.test(textPlain));
   const rtUid = raw.user?.idstr ?? raw.user?.id;
   const mid = String(raw.mid ?? raw.id ?? "");
   const originalUrl =
@@ -475,3 +485,115 @@ export async function fetchUserPosts(
 
   return { posts, seenMids };
 }
+
+/**
+ * Tests either a candidate custom cookie string or the currently active cookie
+ * (custom or visitor) against Weibo's profile endpoint.
+ */
+export async function testWeiboCookie(
+  db: D1Database,
+  options?: { candidateCookie?: string; testUid?: string }
+): Promise<CookieTestResultDto> {
+  const testUid = options?.testUid?.trim() || "2656274875";
+  const startedAt = Date.now();
+
+  let cookieStr: string;
+  let source: "custom" | "visitor";
+
+  if (options?.candidateCookie && options.candidateCookie.trim()) {
+    cookieStr = options.candidateCookie.trim();
+    source = "custom";
+  } else {
+    try {
+      const resolved = await getWeiboCookie(db);
+      cookieStr = resolved.cookie;
+      source = resolved.source;
+    } catch (err) {
+      return {
+        ok: false,
+        source: "visitor",
+        testedUid: testUid,
+        latencyMs: Date.now() - startedAt,
+        message: err instanceof Error ? err.message : "获取访客凭证失败",
+      };
+    }
+  }
+
+  const url = `https://m.weibo.cn/api/container/getIndex?type=uid&value=${encodeURIComponent(testUid)}`;
+  try {
+    const resp = await fetch(url, {
+      method: "GET",
+      redirect: "manual",
+      headers: buildWeiboHeaders(url, `https://m.weibo.cn/u/${testUid}`, cookieStr),
+    });
+    const latencyMs = Date.now() - startedAt;
+    const contentType = resp.headers.get("content-type") ?? "";
+
+    if (resp.status === 302) {
+      return {
+        ok: false,
+        source,
+        testedUid: testUid,
+        latencyMs,
+        message: "触发登录/访客跳转（HTTP 302），Cookie 可能已失效",
+      };
+    }
+    if (resp.status === 403 || resp.status === 418 || resp.status === 432) {
+      return {
+        ok: false,
+        source,
+        testedUid: testUid,
+        latencyMs,
+        message: `微博接口拒绝访问（HTTP ${resp.status}），可能受风控或凭证失效`,
+      };
+    }
+    if (!resp.ok) {
+      return {
+        ok: false,
+        source,
+        testedUid: testUid,
+        latencyMs,
+        message: `微博接口返回异常状态（HTTP ${resp.status}）`,
+      };
+    }
+    if (!contentType.includes("json")) {
+      return {
+        ok: false,
+        source,
+        testedUid: testUid,
+        latencyMs,
+        message: "微博返回了非 JSON 页面（可能触发验证或风控）",
+      };
+    }
+
+    const json = (await resp.json()) as ContainerIndexResponse;
+    if (json.ok !== 1 || !json.data?.userInfo) {
+      return {
+        ok: false,
+        source,
+        testedUid: testUid,
+        latencyMs,
+        message: json.msg ? `微博接口返回错误：${json.msg}` : "未返回有效用户信息",
+      };
+    }
+
+    const screenName = json.data.userInfo.screen_name?.trim() || `UID ${testUid}`;
+    return {
+      ok: true,
+      source,
+      testedUid: testUid,
+      screenName,
+      latencyMs,
+      message: `凭证可用（已成功读取「${screenName}」，耗时 ${latencyMs}ms）`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      source,
+      testedUid: testUid,
+      latencyMs: Date.now() - startedAt,
+      message: err instanceof Error ? err.message : "网络请求失败",
+    };
+  }
+}
+

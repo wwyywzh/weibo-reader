@@ -1,22 +1,58 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { Download, Loader2, LogOut, RefreshCw, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import {
+  Activity,
+  Check,
+  Copy,
+  Download,
+  FileDown,
+  Loader2,
+  LogOut,
+  RefreshCw,
+  Rss,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
 import { api } from "../api";
-import type { SettingsDto } from "../../shared/types";
-import { formatFullDateTime } from "../utils/format";
+import type {
+  CookieTestResultDto,
+  GroupDto,
+  SettingsDto,
+  SubscriptionDto,
+} from "../../shared/types";
+import { formatFullDateTime, formatRelativeTime } from "../utils/format";
 
 interface SettingsModalProps {
+  groups: GroupDto[];
+  subscriptions: SubscriptionDto[];
   canInstallPwa: boolean;
   isStandalone: boolean;
   onInstallPwa: () => Promise<void> | void;
+  onRefreshSubscription: (uid: string) => Promise<void>;
+  onDataChanged: () => Promise<void>;
   onClose: () => void;
   onLoggedOut: () => void;
   onNotify: (message: string, isError?: boolean) => void;
 }
 
+const RETENTION_OPTIONS = [
+  { value: 0, label: "永久保留（不自动清理）" },
+  { value: 30, label: "保留近 30 天" },
+  { value: 60, label: "保留近 60 天" },
+  { value: 90, label: "保留近 90 天" },
+  { value: 180, label: "保留近 180 天" },
+  { value: 365, label: "保留近 365 天" },
+];
+
 export function SettingsModal({
+  groups,
+  subscriptions,
   canInstallPwa,
   isStandalone,
   onInstallPwa,
+  onRefreshSubscription,
+  onDataChanged,
   onClose,
   onLoggedOut,
   onNotify,
@@ -25,6 +61,22 @@ export function SettingsModal({
   const [loading, setLoading] = useState(true);
   const [cookieInput, setCookieInput] = useState("");
   const [savingCookie, setSavingCookie] = useState(false);
+  const [testingCookie, setTestingCookie] = useState(false);
+  const [cookieTestResult, setCookieTestResult] = useState<CookieTestResultDto | null>(null);
+
+  const [retentionDays, setRetentionDays] = useState(0);
+  const [savingRetention, setSavingRetention] = useState(false);
+  const [runningCleanup, setRunningCleanup] = useState(false);
+
+  const [rssScope, setRssScope] = useState("all");
+  const [rssFormat, setRssFormat] = useState<"rss" | "atom">("rss");
+  const [rssOriginalOnly, setRssOriginalOnly] = useState(false);
+  const [updatingRss, setUpdatingRss] = useState(false);
+  const [copiedRss, setCopiedRss] = useState(false);
+
+  const [importing, setImporting] = useState(false);
+  const [retryingUid, setRetryingUid] = useState<string | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -32,12 +84,21 @@ export function SettingsModal({
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
+  async function reloadSettings() {
+    const data = await api.getSettings();
+    setSettings(data);
+    setRetentionDays(data.retentionDays ?? 0);
+  }
+
   useEffect(() => {
     let active = true;
     api
       .getSettings()
       .then((data) => {
-        if (active) setSettings(data);
+        if (active) {
+          setSettings(data);
+          setRetentionDays(data.retentionDays ?? 0);
+        }
       })
       .catch((err) => {
         if (active) setError(err instanceof Error ? err.message : "加载设置失败");
@@ -50,6 +111,28 @@ export function SettingsModal({
     };
   }, []);
 
+  const rssFeedUrl = useMemo(() => {
+    if (!settings?.rssToken || typeof window === "undefined") return "";
+    const base = `${window.location.origin}/api/feed/${settings.rssToken}/${
+      rssFormat === "atom" ? "atom.xml" : "rss.xml"
+    }`;
+    const qs = new URLSearchParams();
+    if (rssScope === "starred") {
+      qs.set("starredOnly", "1");
+    } else if (rssScope === "ungrouped") {
+      qs.set("groupId", "ungrouped");
+    } else if (rssScope.startsWith("group:")) {
+      qs.set("groupId", rssScope.slice(6));
+    } else if (rssScope.startsWith("uid:")) {
+      qs.set("uid", rssScope.slice(4));
+    }
+    if (rssOriginalOnly) {
+      qs.set("originalOnly", "1");
+    }
+    const qStr = qs.toString();
+    return qStr ? `${base}?${qStr}` : base;
+  }, [rssFormat, rssOriginalOnly, rssScope, settings?.rssToken]);
+
   async function handleSaveCookie(e: FormEvent) {
     e.preventDefault();
     setError(null);
@@ -59,11 +142,26 @@ export function SettingsModal({
       const res = await api.updateSettings({ weiboCookie: cookieInput.trim() });
       setSettings(res.settings);
       setCookieInput("");
+      setCookieTestResult(null);
       setSuccessMsg("微博 Cookie 设置已保存");
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存失败");
     } finally {
       setSavingCookie(false);
+    }
+  }
+
+  async function handleTestCookie() {
+    setError(null);
+    setSuccessMsg(null);
+    setTestingCookie(true);
+    try {
+      const res = await api.testCookie(cookieInput.trim() || undefined);
+      setCookieTestResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "检测 Cookie 失败");
+    } finally {
+      setTestingCookie(false);
     }
   }
 
@@ -75,6 +173,7 @@ export function SettingsModal({
       const res = await api.updateSettings({ weiboCookie: "", clearVisitorCache: true });
       setSettings(res.settings);
       setCookieInput("");
+      setCookieTestResult(null);
       setSuccessMsg("已恢复自动访客态并清除缓存");
     } catch (err) {
       setError(err instanceof Error ? err.message : "操作失败");
@@ -90,11 +189,149 @@ export function SettingsModal({
     try {
       const res = await api.updateSettings({ clearVisitorCache: true });
       setSettings(res.settings);
+      setCookieTestResult(null);
       setSuccessMsg("已清除访客态缓存，下次抓取时将重新获取");
     } catch (err) {
       setError(err instanceof Error ? err.message : "操作失败");
     } finally {
       setSavingCookie(false);
+    }
+  }
+
+  async function handleRetrySub(uid: string) {
+    setRetryingUid(uid);
+    try {
+      await onRefreshSubscription(uid);
+      await reloadSettings();
+    } finally {
+      setRetryingUid(null);
+    }
+  }
+
+  async function handleSaveRetention(nextDays: number) {
+    setError(null);
+    setSuccessMsg(null);
+    setRetentionDays(nextDays);
+    setSavingRetention(true);
+    try {
+      const res = await api.updateSettings({ retentionDays: nextDays });
+      setSettings(res.settings);
+      setSuccessMsg(
+        nextDays === 0
+          ? "已设为永久保留，不自动清理旧微博"
+          : `已更新自动清理策略：保留近 ${nextDays} 天已读微博（收藏永久保留）`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存清理策略失败");
+    } finally {
+      setSavingRetention(false);
+    }
+  }
+
+  async function handleRunCleanupNow() {
+    if (retentionDays <= 0) {
+      setError("请先选择大于 0 的保留天数后再执行手动清理");
+      return;
+    }
+    const confirmed = window.confirm(
+      `确定立即清理 ${retentionDays} 天前所有「已读且未收藏」的微博吗？未读微博和星标收藏不会被删除。`
+    );
+    if (!confirmed) return;
+
+    setError(null);
+    setSuccessMsg(null);
+    setRunningCleanup(true);
+    try {
+      const res = await api.runCleanup(retentionDays);
+      await Promise.all([reloadSettings(), onDataChanged()]);
+      setSuccessMsg(
+        res.deletedCount > 0
+          ? `清理完成：已移除 ${res.deletedCount} 条旧微博，剩余 ${res.remainingPosts} 条`
+          : `没有符合清理条件的旧微博（当前共 ${res.remainingPosts} 条）`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "执行清理失败");
+    } finally {
+      setRunningCleanup(false);
+    }
+  }
+
+  async function handleGenerateRssToken() {
+    if (settings?.rssToken) {
+      const confirmed = window.confirm(
+        "重置私有 RSS 令牌后，旧链接将立即失效，需要在外部 RSS 客户端中更新地址。确定继续吗？"
+      );
+      if (!confirmed) return;
+    }
+    setError(null);
+    setSuccessMsg(null);
+    setUpdatingRss(true);
+    try {
+      const res = await api.generateRssToken();
+      setSettings(res.settings);
+      setSuccessMsg("已生成新的私有 RSS 订阅链接");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "生成 RSS 令牌失败");
+    } finally {
+      setUpdatingRss(false);
+    }
+  }
+
+  async function handleDisableRssToken() {
+    const confirmed = window.confirm("停用后，当前所有私有 RSS/Atom 链接都将失效。确定停用吗？");
+    if (!confirmed) return;
+    setError(null);
+    setSuccessMsg(null);
+    setUpdatingRss(true);
+    try {
+      const res = await api.deleteRssToken();
+      setSettings(res.settings);
+      setSuccessMsg("已停用私有 RSS 订阅源");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "停用失败");
+    } finally {
+      setUpdatingRss(false);
+    }
+  }
+
+  async function handleCopyRssUrl() {
+    if (!rssFeedUrl) return;
+    try {
+      await navigator.clipboard.writeText(rssFeedUrl);
+      setCopiedRss(true);
+      window.setTimeout(() => setCopiedRss(false), 1800);
+      onNotify("已复制私有 RSS 链接");
+    } catch {
+      onNotify("复制失败，请手动选中链接复制", true);
+    }
+  }
+
+  async function handleImportFile(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setError(null);
+    setSuccessMsg(null);
+    setImporting(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const res = await api.importSubscriptions(parsed);
+      await Promise.all([reloadSettings(), onDataChanged()]);
+      setSuccessMsg(
+        `导入完成：新建分组 ${res.groupsCreated} 个，新增订阅 ${res.subscriptionsAdded} 个，更新分组 ${res.subscriptionsUpdated} 个，跳过已有 ${res.subscriptionsSkipped} 个`
+      );
+    } catch (err) {
+      setError(
+        err instanceof SyntaxError
+          ? "导入失败：文件不是有效的 JSON 格式"
+          : err instanceof Error
+            ? err.message
+            : "导入失败"
+      );
+    } finally {
+      setImporting(false);
     }
   }
 
@@ -142,7 +379,7 @@ export function SettingsModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <h2 id="settings-title">设置与同步日志</h2>
+          <h2 id="settings-title">设置与运维中心</h2>
           <button
             type="button"
             className="icon-btn"
@@ -188,13 +425,23 @@ export function SettingsModal({
                 </div>
 
                 <p className="field-help" style={{ marginTop: 0, marginBottom: 12 }}>
-                  默认使用自动生成的微博访客凭证（无需登录）。若部分博主仅登录后可见或云端 IP 遇到风控，可在此填入个人浏览器抓取的 Cookie（至少包含 <code>SUB=...</code>）。
+                  默认使用自动生成的微博访客凭证（无需登录）。若部分博主仅登录后可见或云端 IP 遇到风控，可在此填入个人浏览器抓取的 Cookie（至少包含 <code>SUB=...</code>），保存前可先一键检测有效性。
                 </p>
 
                 {settings.hasCustomCookie && settings.customCookiePreview && (
                   <p className="field-help" style={{ marginTop: 0, marginBottom: 10 }}>
                     当前已配置：<code>{settings.customCookiePreview}</code>
                   </p>
+                )}
+
+                {cookieTestResult && (
+                  <div
+                    className={`alert ${cookieTestResult.ok ? "alert-ok" : "alert-error"}`}
+                    role="status"
+                    style={{ marginBottom: 10 }}
+                  >
+                    {cookieTestResult.message}
+                  </div>
                 )}
 
                 <form onSubmit={handleSaveCookie}>
@@ -213,6 +460,22 @@ export function SettingsModal({
                       disabled={savingCookie || !cookieInput.trim()}
                     >
                       保存 Cookie
+                    </button>
+                    <button
+                      id="btn-test-cookie"
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={testingCookie}
+                      onClick={() => void handleTestCookie()}
+                    >
+                      {testingCookie ? (
+                        <Loader2 size={12} className="spin" />
+                      ) : (
+                        <ShieldCheck size={13} />
+                      )}
+                      <span>
+                        {cookieInput.trim() ? "检测输入 Cookie" : "检测当前凭证"}
+                      </span>
                     </button>
                     {settings.hasCustomCookie ? (
                       <button
@@ -240,15 +503,98 @@ export function SettingsModal({
 
               <section className="settings-section">
                 <div className="settings-section-title">
-                  <span>定时刷新状态</span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Activity size={14} />
+                    <span>抓取健康监控</span>
+                  </span>
+                  <span
+                    className={`status-pill ${
+                      settings.errorSubscriptionCount > 0
+                        ? "status-pill-err"
+                        : "status-pill-ok"
+                    }`}
+                  >
+                    {settings.errorSubscriptionCount > 0
+                      ? `${settings.errorSubscriptionCount} 个异常`
+                      : "全部正常"}
+                  </span>
+                </div>
+
+                {settings.subscriptionHealth.length === 0 ? (
+                  <p className="field-help" style={{ marginTop: 0 }}>暂无订阅账号。</p>
+                ) : (
+                  <div style={{ overflowX: "auto", marginBottom: 14 }}>
+                    <table className="sync-log-table">
+                      <thead>
+                        <tr>
+                          <th>博主</th>
+                          <th>状态</th>
+                          <th>最近抓取</th>
+                          <th>连续失败</th>
+                          <th>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody className="tabular-nums">
+                        {settings.subscriptionHealth.map((item) => {
+                          const isErr = item.status === "error" || item.consecutiveErrors > 0;
+                          return (
+                            <tr key={item.weiboUid} title={item.lastError ?? undefined}>
+                              <td>
+                                <div style={{ fontWeight: 550 }}>{item.screenName}</div>
+                                {item.lastError && (
+                                  <div className="health-error-note">{item.lastError}</div>
+                                )}
+                              </td>
+                              <td>
+                                <span
+                                  className={`status-pill ${
+                                    isErr ? "status-pill-err" : "status-pill-ok"
+                                  }`}
+                                >
+                                  {isErr ? "异常" : "正常"}
+                                </span>
+                              </td>
+                              <td style={{ whiteSpace: "nowrap" }}>
+                                {item.lastFetchedAt
+                                  ? formatRelativeTime(item.lastFetchedAt)
+                                  : "尚未抓取"}
+                              </td>
+                              <td
+                                style={{
+                                  color: isErr ? "var(--status-err)" : "var(--ink-muted)",
+                                }}
+                              >
+                                {item.consecutiveErrors}
+                              </td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  disabled={retryingUid !== null}
+                                  onClick={() => void handleRetrySub(item.weiboUid)}
+                                  style={{ padding: "3px 8px" }}
+                                >
+                                  <RefreshCw
+                                    size={12}
+                                    className={retryingUid === item.weiboUid ? "spin" : undefined}
+                                  />
+                                  <span>重试</span>
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                <div className="settings-section-title" style={{ marginTop: 6 }}>
+                  <span>定时刷新日志</span>
                   <span className="status-pill status-pill-ok">
                     {settings.cronSchedule}
                   </span>
                 </div>
-                <p className="field-help" style={{ marginTop: 0, marginBottom: 12 }}>
-                  已通过 Cloudflare Cron Triggers 配置为每 15 分钟自动检查最早更新的一批订阅并写入 D1。
-                </p>
-
                 {settings.recentSyncLogs.length === 0 ? (
                   <p className="field-help">暂无批量同步记录。</p>
                 ) : (
@@ -288,6 +634,221 @@ export function SettingsModal({
                     </table>
                   </div>
                 )}
+              </section>
+
+              <section className="settings-section">
+                <div className="settings-section-title">
+                  <span>数据保留与自动清理</span>
+                  <span className="status-pill status-pill-ok">
+                    {retentionDays > 0 ? `保留 ${retentionDays} 天` : "永久保留"}
+                  </span>
+                </div>
+                <p className="field-help" style={{ marginTop: 0, marginBottom: 10 }}>
+                  自动清理仅删除超出保留天数的<strong>已读且未收藏</strong>微博；未读微博与星标收藏始终永久保留。
+                </p>
+                <div className="settings-inline-controls">
+                  <select
+                    id="retention-days-select"
+                    className="select"
+                    value={retentionDays}
+                    disabled={savingRetention}
+                    onChange={(e) => void handleSaveRetention(Number(e.target.value))}
+                    aria-label="数据保留周期"
+                  >
+                    {RETENTION_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    id="btn-run-cleanup"
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={runningCleanup || retentionDays <= 0}
+                    onClick={() => void handleRunCleanupNow()}
+                  >
+                    {runningCleanup ? (
+                      <Loader2 size={12} className="spin" />
+                    ) : (
+                      <Trash2 size={13} />
+                    )}
+                    <span>立即清理</span>
+                  </button>
+                </div>
+                {settings.lastCleanupAt && (
+                  <p className="field-help" style={{ marginTop: 8, marginBottom: 0 }}>
+                    上次清理：{formatFullDateTime(settings.lastCleanupAt)}（清理 {settings.lastCleanupDeleted} 条）
+                  </p>
+                )}
+              </section>
+
+              <section className="settings-section">
+                <div className="settings-section-title">
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Rss size={14} />
+                    <span>私有 RSS / Atom 订阅源</span>
+                  </span>
+                  <span
+                    className={`status-pill ${
+                      settings.rssToken ? "status-pill-ok" : "status-pill-warn"
+                    }`}
+                  >
+                    {settings.rssToken ? "已启用" : "未启用"}
+                  </span>
+                </div>
+                <p className="field-help" style={{ marginTop: 0, marginBottom: 10 }}>
+                  生成带私有令牌的 RSS 2.0 / Atom 1.0 订阅链接，可在 Reeder、NetNewsWire、Follow 等第三方客户端中直接订阅。请勿公开分享该链接。
+                </p>
+
+                {!settings.rssToken ? (
+                  <button
+                    id="btn-enable-rss"
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={updatingRss}
+                    onClick={() => void handleGenerateRssToken()}
+                  >
+                    {updatingRss ? <Loader2 size={12} className="spin" /> : <Rss size={13} />}
+                    <span>生成私有 RSS 链接</span>
+                  </button>
+                ) : (
+                  <div className="rss-config-box">
+                    <div className="settings-inline-controls" style={{ marginBottom: 10 }}>
+                      <select
+                        className="select"
+                        value={rssScope}
+                        onChange={(e) => setRssScope(e.target.value)}
+                        aria-label="RSS 输出范围"
+                      >
+                        <option value="all">全部时间线</option>
+                        <option value="starred">星标收藏</option>
+                        <option value="ungrouped">未分组订阅</option>
+                        {groups.map((g) => (
+                          <option key={g.id} value={`group:${g.id}`}>
+                            分组：{g.name}
+                          </option>
+                        ))}
+                        {subscriptions.map((s) => (
+                          <option key={s.weiboUid} value={`uid:${s.weiboUid}`}>
+                            博主：{s.screenName}
+                          </option>
+                        ))}
+                      </select>
+
+                      <select
+                        className="select"
+                        style={{ maxWidth: 130 }}
+                        value={rssFormat}
+                        onChange={(e) => setRssFormat(e.target.value as "rss" | "atom")}
+                        aria-label="RSS 格式"
+                      >
+                        <option value="rss">RSS 2.0</option>
+                        <option value="atom">Atom 1.0</option>
+                      </select>
+
+                      <label className="inline-check-label">
+                        <input
+                          type="checkbox"
+                          checked={rssOriginalOnly}
+                          onChange={(e) => setRssOriginalOnly(e.target.checked)}
+                        />
+                        <span>仅原创</span>
+                      </label>
+                    </div>
+
+                    <div className="rss-url-row">
+                      <input
+                        id="rss-feed-url-input"
+                        type="text"
+                        className="input"
+                        readOnly
+                        value={rssFeedUrl}
+                        onFocus={(e) => e.currentTarget.select()}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => void handleCopyRssUrl()}
+                      >
+                        {copiedRss ? <Check size={13} /> : <Copy size={13} />}
+                        <span>{copiedRss ? "已复制" : "复制"}</span>
+                      </button>
+                    </div>
+
+                    <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={updatingRss}
+                        onClick={() => void handleGenerateRssToken()}
+                      >
+                        <RefreshCw size={12} />
+                        <span>重置令牌</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={updatingRss}
+                        onClick={() => void handleDisableRssToken()}
+                      >
+                        停用订阅源
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              <section className="settings-section">
+                <div className="settings-section-title">
+                  <span>数据备份、导入与导出</span>
+                </div>
+                <p className="field-help" style={{ marginTop: 0, marginBottom: 10 }}>
+                  支持导出全部订阅与分组配置（JSON）以便备份迁移，以及将星标收藏导出为 Markdown 归档文件。
+                </p>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                  <a
+                    id="btn-export-subs"
+                    href="/api/export/subscriptions"
+                    download="weibo-reader-subscriptions.json"
+                    className="btn btn-secondary btn-sm"
+                  >
+                    <FileDown size={13} />
+                    <span>导出订阅与分组 (JSON)</span>
+                  </a>
+
+                  <button
+                    id="btn-import-subs"
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={importing}
+                    onClick={() => importInputRef.current?.click()}
+                  >
+                    {importing ? (
+                      <Loader2 size={13} className="spin" />
+                    ) : (
+                      <Upload size={13} />
+                    )}
+                    <span>导入订阅 (JSON)</span>
+                  </button>
+                  <input
+                    ref={importInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    style={{ display: "none" }}
+                    onChange={(e) => void handleImportFile(e)}
+                  />
+
+                  <a
+                    id="btn-export-starred-md"
+                    href="/api/export/starred?format=markdown"
+                    download="weibo-reader-starred.md"
+                    className="btn btn-secondary btn-sm"
+                  >
+                    <Download size={13} />
+                    <span>导出星标收藏 (Markdown)</span>
+                  </a>
+                </div>
               </section>
 
               <section className="settings-section">
