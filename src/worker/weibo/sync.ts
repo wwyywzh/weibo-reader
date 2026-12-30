@@ -29,12 +29,25 @@ export async function syncSingleSubscription(
   options?: { refreshProfile?: boolean; maxExtendCalls?: number }
 ): Promise<SingleSyncResult> {
   const uid = subscription.weiboUid;
-  let containerId = subscription.containerId;
-  let profile = null;
+  let containerId = subscription.containerId ?? `107603${uid}`;
+  let profile: Awaited<ReturnType<typeof fetchUserProfile>> | null = null;
 
-  if (options?.refreshProfile || !containerId) {
-    profile = await fetchUserProfile(uid, db);
-    containerId = profile.containerId ?? `107603${uid}`;
+  if (options?.refreshProfile || !subscription.containerId) {
+    try {
+      profile = await fetchUserProfile(uid, db);
+      containerId = profile.containerId ?? `107603${uid}`;
+    } catch (err) {
+      // Some accounts (empty tabsInfo) have flaky profile endpoints while the
+      // timeline container itself is fetchable; keep syncing via known containerId.
+      console.warn(
+        JSON.stringify({
+          message: "fetchUserProfile failed during sync, falling back to container timeline",
+          uid,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+      profile = null;
+    }
   }
 
   // First fetch the raw post list using a lightweight existing-MID lookup so we

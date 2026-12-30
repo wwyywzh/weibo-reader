@@ -5,7 +5,7 @@ import type {
   RetweetedPost,
 } from "../../shared/types";
 import type { NewPostRecord, UpsertSubscriptionInput } from "../db/queries";
-import { DEFAULT_UA, getWeiboCookie } from "./cookie";
+import { DEFAULT_UA, DESKTOP_UA, getWeiboCookie } from "./cookie";
 import { htmlToPlainText, parseWeiboDate, sanitizeWeiboHtml } from "./sanitize";
 
 interface WeiboTab {
@@ -119,7 +119,7 @@ function toHttpsUrl(url: string | null | undefined): string | null {
 function buildWeiboHeaders(url: string, referer: string, cookie: string): Record<string, string> {
   const isMobile = url.includes("m.weibo.cn");
   const headers: Record<string, string> = {
-    "User-Agent": DEFAULT_UA,
+    "User-Agent": isMobile ? DEFAULT_UA : DESKTOP_UA,
     Accept: "application/json, text/plain, */*",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     Referer: referer,
@@ -132,63 +132,87 @@ function buildWeiboHeaders(url: string, referer: string, cookie: string): Record
   return headers;
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function weiboFetchJson<T>(
   url: string,
   referer: string,
   db: D1Database
 ): Promise<T> {
   let cookieResult = await getWeiboCookie(db);
+  let customRejected = false;
+  let lastStatus = 0;
+  let lastWasLoginRedirect = false;
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // Up to 3 attempts: first with current (custom or cached visitor) cookie, then
+  // retrying with freshly minted visitor cookies on 302/403/418/432 or ok:-100.
+  for (let attempt = 0; attempt < 3; attempt++) {
     const resp = await fetch(url, {
       method: "GET",
       redirect: "manual",
       headers: buildWeiboHeaders(url, referer, cookieResult.cookie),
     });
+    lastStatus = resp.status;
 
     const contentType = resp.headers.get("content-type") ?? "";
-    const shouldRetryVisitor =
-      cookieResult.source === "visitor" &&
-      attempt === 0 &&
-      (resp.status === 302 ||
-        resp.status === 403 ||
-        resp.status === 432 ||
-        resp.status === 418 ||
-        (resp.ok && !contentType.includes("json")));
-
-    if (shouldRetryVisitor) {
-      cookieResult = await getWeiboCookie(db, { forceRefresh: true });
-      continue;
+    const isJson = contentType.includes("json");
+    let jsonBody: ({ ok?: number } & T) | null = null;
+    if (isJson) {
+      try {
+        jsonBody = (await resp.json()) as { ok?: number } & T;
+      } catch {
+        jsonBody = null;
+      }
     }
 
-    if (resp.status === 302) {
-      throw new Error(
-        cookieResult.source === "custom"
-          ? "自定义微博 Cookie 已失效，触发了登录/访客跳转，请在设置中更新 Cookie"
-          : "微博要求验证访客身份（HTTP 302），请在设置中配置个人微博 Cookie"
-      );
-    }
+    const nonJsonOk = resp.ok && !isJson;
+    const rejected =
+      resp.status === 302 ||
+      resp.status === 403 ||
+      resp.status === 418 ||
+      resp.status === 432 ||
+      nonJsonOk ||
+      jsonBody?.ok === -100;
 
-    if (resp.status === 432 || resp.status === 403 || resp.status === 418) {
-      throw new Error(
-        cookieResult.source === "custom"
-          ? `微博接口拒绝访问（HTTP ${resp.status}），自定义 Cookie 可能已过期或受风控`
-          : `微博接口触发风控（HTTP ${resp.status}），可在设置中配置个人微博 Cookie 缓解`
-      );
+    if (rejected) {
+      if (resp.status === 302 || jsonBody?.ok === -100) lastWasLoginRedirect = true;
+      if (cookieResult.source === "custom") customRejected = true;
+
+      if (attempt < 2) {
+        await sleepMs(250 * (attempt + 1));
+        try {
+          cookieResult = await getWeiboCookie(db, {
+            forceRefresh: true,
+            preferVisitor: true,
+          });
+        } catch {
+          // Keep trying once more; next attempt will re-throw mint or fetch error.
+        }
+        continue;
+      }
+
+      break;
     }
 
     if (!resp.ok) {
       throw new Error(`请求微博接口失败（HTTP ${resp.status}）`);
     }
-
-    if (!contentType.includes("json")) {
+    if (!isJson || jsonBody === null) {
       throw new Error("微博接口返回了非 JSON 页面（可能触发验证或风控）");
     }
-
-    return (await resp.json()) as T;
+    return jsonBody as T;
   }
 
-  throw new Error("请求微博接口重试后仍失败");
+  if (customRejected && lastWasLoginRedirect) {
+    throw new Error(
+      `自定义微博 Cookie 登录态已失效（ok:-100/302），已自动回退访客态重试仍受限（HTTP ${lastStatus}），请在设置中更新 Cookie 或清除自定义 Cookie`
+    );
+  }
+  throw new Error(
+    `微博接口拒绝访问或触发风控（HTTP ${lastStatus}），访客凭证刷新后重试仍受限，请稍后重试`
+  );
 }
 
 export async function resolveWeiboUid(rawInput: string, db: D1Database): Promise<string> {
@@ -567,13 +591,25 @@ export async function testWeiboCookie(
     }
 
     const json = (await resp.json()) as ContainerIndexResponse;
+    if (json.ok === -100) {
+      return {
+        ok: false,
+        source,
+        testedUid: testUid,
+        latencyMs,
+        message:
+          "Cookie 登录态已失效（微博返回 ok:-100，需重新登录）；公开博主可清除自定义 Cookie 使用访客态",
+      };
+    }
     if (json.ok !== 1 || !json.data?.userInfo) {
       return {
         ok: false,
         source,
         testedUid: testUid,
         latencyMs,
-        message: json.msg ? `微博接口返回错误：${json.msg}` : "未返回有效用户信息",
+        message: json.msg
+          ? `微博接口返回错误：${json.msg}`
+          : `未返回有效用户信息（ok=${json.ok ?? "null"}）`,
       };
     }
 
