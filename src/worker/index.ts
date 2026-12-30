@@ -52,6 +52,7 @@ import {
   setSubscriptionGroup,
   updateGroup,
   updatePostExpandedText,
+  updateSubscriptionSyncError,
   upsertSubscription,
 } from "./db/queries";
 import {
@@ -69,7 +70,12 @@ import {
 } from "./weibo/client";
 import { htmlToPlainText, sanitizeWeiboHtml } from "./weibo/sanitize";
 import { syncBatchSubscriptions, syncSingleSubscription } from "./weibo/sync";
-import { renderAtomXml, renderRssXml, renderStarredMarkdown } from "./feed";
+import {
+  renderAtomXml,
+  renderRssHubCompatibleXml,
+  renderRssXml,
+  renderStarredMarkdown,
+} from "./feed";
 
 const MEDIA_ALLOWED_SUFFIXES = [
   "sinaimg.cn",
@@ -167,6 +173,9 @@ app.notFound((c) => {
   if (c.req.path.startsWith("/api/")) {
     return c.json({ error: "接口不存在" }, 404);
   }
+  if (c.req.path === "/healthz" || c.req.path.startsWith("/weibo/")) {
+    return c.text("Not Found", 404);
+  }
   return c.env.ASSETS.fetch(c.req.raw);
 });
 
@@ -237,6 +246,117 @@ app.post("/api/auth/logout", (c) => {
   clearSessionCookie(c);
   return c.json({ ok: true });
 });
+
+// -----------------------------------------------------------------------------
+// RSSHub-compatible public endpoints (drop-in replacement for /weibo/user/:uid)
+// -----------------------------------------------------------------------------
+
+const LEGACY_FEED_STALE_MS = 10 * 60 * 1000;
+const LEGACY_FEED_FAIL_COOLDOWN_MS = 5 * 60 * 1000;
+const inflightLegacyUserSyncs = new Map<string, Promise<void>>();
+const legacyFailureRetryAfter = new Map<string, number>();
+
+async function ensureLegacyFeedFresh(db: D1Database, uid: string): Promise<void> {
+  if ((legacyFailureRetryAfter.get(uid) ?? 0) > Date.now()) {
+    return;
+  }
+
+  try {
+    let sub = await getSubscriptionByUid(db, uid);
+    let isNewSubscription = false;
+
+    if (!sub) {
+      const profile = await fetchUserProfile(uid, db);
+      sub = await upsertSubscription(db, { ...profile, groupId: null });
+      isNewSubscription = true;
+    }
+
+    const isStale =
+      !sub.lastFetchedAt || Date.now() - sub.lastFetchedAt > LEGACY_FEED_STALE_MS;
+    if (sub.status !== "paused" && (isNewSubscription || isStale)) {
+      try {
+        await syncSingleSubscription(db, sub, {
+          refreshProfile: false,
+          maxExtendCalls: isNewSubscription ? 5 : 3,
+        });
+        legacyFailureRetryAfter.delete(uid);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await updateSubscriptionSyncError(db, uid, message).catch(() => {});
+        legacyFailureRetryAfter.set(
+          uid,
+          Date.now() + LEGACY_FEED_FAIL_COOLDOWN_MS
+        );
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (!legacyFailureRetryAfter.has(uid)) {
+      legacyFailureRetryAfter.set(
+        uid,
+        Date.now() + LEGACY_FEED_FAIL_COOLDOWN_MS
+      );
+    }
+    throw err;
+  }
+}
+
+app.get("/healthz", (c) => c.text("ok"));
+
+const handleLegacyUserFeed = async (c: Context<{ Bindings: AppEnv }>) => {
+  const uid = (c.req.param("uid") ?? "").trim();
+  if (!/^\d{5,15}$/.test(uid)) {
+    return c.text("Invalid weibo uid", 400);
+  }
+
+  let inflight = inflightLegacyUserSyncs.get(uid);
+  if (!inflight) {
+    inflight = ensureLegacyFeedFresh(c.env.DB, uid).finally(() => {
+      inflightLegacyUserSyncs.delete(uid);
+    });
+    inflightLegacyUserSyncs.set(uid, inflight);
+  }
+
+  let syncError: string | null = null;
+  try {
+    await inflight;
+  } catch (err) {
+    syncError = err instanceof Error ? err.message : String(err);
+  }
+
+  const [{ posts }, sub] = await Promise.all([
+    listPosts(c.env.DB, {
+      uid,
+      limit: 50,
+      originalOnly:
+        c.req.query("originalOnly") === "1" ||
+        c.req.query("originalOnly") === "true",
+    }),
+    getSubscriptionByUid(c.env.DB, uid),
+  ]);
+
+  if (posts.length === 0 && syncError) {
+    return c.text(`微博抓取失败：${syncError}`, 502);
+  }
+
+  const screenName = sub?.screenName || posts[0]?.screenName || uid;
+  const xml = renderRssHubCompatibleXml(posts, {
+    title: `${screenName}的微博`,
+    link: `https://weibo.com/${uid}/`,
+    description: sub?.description?.trim() || `${screenName}的微博`,
+    selfUrl: c.req.url,
+  });
+
+  return new Response(xml, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/rss+xml; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+};
+
+app.on("GET", ["/weibo/user/:uid", "/weibo/user/:uid/"], handleLegacyUserFeed);
 
 async function handlePrivateFeed(
   c: Context<{ Bindings: AppEnv }>,

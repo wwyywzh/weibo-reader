@@ -45,6 +45,32 @@ const RETENTION_OPTIONS = [
   { value: 365, label: "保留近 365 天" },
 ];
 
+/**
+ * Works over plain HTTP on LAN (where navigator.clipboard is undefined)
+ * by falling back to a temporary textarea + execCommand("copy").
+ */
+async function copyTextWithFallback(text: string): Promise<void> {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "-9999px";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  try {
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    if (!ok) throw new Error("execCommand copy failed");
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
 export function SettingsModal({
   groups,
   subscriptions,
@@ -68,6 +94,9 @@ export function SettingsModal({
   const [savingRetention, setSavingRetention] = useState(false);
   const [runningCleanup, setRunningCleanup] = useState(false);
 
+  const [bloggerUid, setBloggerUid] = useState("");
+  const [bloggerOriginalOnly, setBloggerOriginalOnly] = useState(false);
+  const [copiedBloggerRss, setCopiedBloggerRss] = useState(false);
   const [rssScope, setRssScope] = useState("all");
   const [rssFormat, setRssFormat] = useState<"rss" | "atom">("rss");
   const [rssOriginalOnly, setRssOriginalOnly] = useState(false);
@@ -111,6 +140,18 @@ export function SettingsModal({
     };
   }, []);
 
+  const effectiveBloggerUid = subscriptions.some(
+    (s) => s.weiboUid === bloggerUid
+  )
+    ? bloggerUid
+    : (subscriptions[0]?.weiboUid ?? "");
+
+  const bloggerFeedUrl = useMemo(() => {
+    if (!effectiveBloggerUid || typeof window === "undefined") return "";
+    const base = `${window.location.origin}/weibo/user/${effectiveBloggerUid}`;
+    return bloggerOriginalOnly ? `${base}?originalOnly=1` : base;
+  }, [bloggerOriginalOnly, effectiveBloggerUid]);
+
   const rssFeedUrl = useMemo(() => {
     if (!settings?.rssToken || typeof window === "undefined") return "";
     const base = `${window.location.origin}/api/feed/${settings.rssToken}/${
@@ -123,8 +164,6 @@ export function SettingsModal({
       qs.set("groupId", "ungrouped");
     } else if (rssScope.startsWith("group:")) {
       qs.set("groupId", rssScope.slice(6));
-    } else if (rssScope.startsWith("uid:")) {
-      qs.set("uid", rssScope.slice(4));
     }
     if (rssOriginalOnly) {
       qs.set("originalOnly", "1");
@@ -132,6 +171,18 @@ export function SettingsModal({
     const qStr = qs.toString();
     return qStr ? `${base}?${qStr}` : base;
   }, [rssFormat, rssOriginalOnly, rssScope, settings?.rssToken]);
+
+  async function handleCopyBloggerRss() {
+    if (!bloggerFeedUrl) return;
+    try {
+      await copyTextWithFallback(bloggerFeedUrl);
+      setCopiedBloggerRss(true);
+      window.setTimeout(() => setCopiedBloggerRss(false), 1800);
+      onNotify("已复制博主 RSS 链接");
+    } catch {
+      onNotify("复制失败，请手动选中链接复制", true);
+    }
+  }
 
   async function handleSaveCookie(e: FormEvent) {
     e.preventDefault();
@@ -297,7 +348,7 @@ export function SettingsModal({
   async function handleCopyRssUrl() {
     if (!rssFeedUrl) return;
     try {
-      await navigator.clipboard.writeText(rssFeedUrl);
+      await copyTextWithFallback(rssFeedUrl);
       setCopiedRss(true);
       window.setTimeout(() => setCopiedRss(false), 1800);
       onNotify("已复制私有 RSS 链接");
@@ -687,19 +738,75 @@ export function SettingsModal({
                 <div className="settings-section-title">
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                     <Rss size={14} />
-                    <span>私有 RSS / Atom 订阅源</span>
+                    <span>RSS / Atom 订阅源</span>
                   </span>
+                </div>
+
+                <div style={{ marginBottom: 16 }}>
+                  <p className="field-help" style={{ marginTop: 0, marginBottom: 8 }}>
+                    <strong>单博主 RSS（RSSHub 兼容格式）</strong>：地址为 <code>/weibo/user/&lt;UID&gt;</code>，无需令牌，可直接替换 RSSHub 的同格式订阅地址，客户端无需修改已有链接。
+                  </p>
+                  {subscriptions.length === 0 ? (
+                    <p className="field-help" style={{ margin: 0 }}>
+                      当前还没有订阅博主，添加订阅后这里会自动生成对应的 RSS 链接。
+                    </p>
+                  ) : (
+                    <>
+                      <div className="settings-inline-controls" style={{ marginBottom: 10 }}>
+                        <select
+                          className="select"
+                          value={effectiveBloggerUid}
+                          onChange={(e) => setBloggerUid(e.target.value)}
+                          aria-label="选择博主生成 RSS"
+                        >
+                          {subscriptions.map((s) => (
+                            <option key={s.weiboUid} value={s.weiboUid}>
+                              博主：{s.screenName}
+                            </option>
+                          ))}
+                        </select>
+                        <label className="inline-check-label">
+                          <input
+                            type="checkbox"
+                            checked={bloggerOriginalOnly}
+                            onChange={(e) => setBloggerOriginalOnly(e.target.checked)}
+                          />
+                          <span>仅原创</span>
+                        </label>
+                      </div>
+                      <div className="rss-url-row">
+                        <input
+                          id="blogger-rss-feed-url-input"
+                          type="text"
+                          className="input"
+                          readOnly
+                          value={bloggerFeedUrl}
+                          onFocus={(e) => e.currentTarget.select()}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => void handleCopyBloggerRss()}
+                        >
+                          {copiedBloggerRss ? <Check size={13} /> : <Copy size={13} />}
+                          <span>{copiedBloggerRss ? "已复制" : "复制"}</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div
+                  className="field-help"
+                  style={{ marginTop: 0, marginBottom: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}
+                >
+                  <span>聚合 / 分组 / 星标订阅源（带私有令牌保护，支持 RSS 2.0 / Atom 1.0）</span>
                   <span
-                    className={`status-pill ${
-                      settings.rssToken ? "status-pill-ok" : "status-pill-warn"
-                    }`}
+                    className={`status-pill ${settings.rssToken ? "status-pill-ok" : "status-pill-warn"}`}
                   >
                     {settings.rssToken ? "已启用" : "未启用"}
                   </span>
                 </div>
-                <p className="field-help" style={{ marginTop: 0, marginBottom: 10 }}>
-                  生成带私有令牌的 RSS 2.0 / Atom 1.0 订阅链接，可在 Reeder、NetNewsWire、Follow 等第三方客户端中直接订阅。请勿公开分享该链接。
-                </p>
 
                 {!settings.rssToken ? (
                   <button
@@ -727,11 +834,6 @@ export function SettingsModal({
                         {groups.map((g) => (
                           <option key={g.id} value={`group:${g.id}`}>
                             分组：{g.name}
-                          </option>
-                        ))}
-                        {subscriptions.map((s) => (
-                          <option key={s.weiboUid} value={`uid:${s.weiboUid}`}>
-                            博主：{s.screenName}
                           </option>
                         ))}
                       </select>

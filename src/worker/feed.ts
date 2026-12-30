@@ -15,16 +15,46 @@ function wrapCdata(html: string): string {
 
 /**
  * Unwraps `/api/media/proxy?url=...` inside sanitized HTML so external RSS readers
- * (which do not hold the app's session cookie) receive direct HTTPS image URLs.
+ * (which do not hold the app's session cookie) receive direct HTTPS image URLs,
+ * and ensures every inline <img> carries referrerpolicy="no-referrer" to avoid
+ * Sina hotlink 403s in external clients.
  */
 function unwrapProxiedHtml(html: string): string {
-  return html.replace(/\/api\/media\/proxy\?url=([^"'\s>]+)/g, (_m, encoded: string) => {
-    try {
-      return escapeXml(decodeURIComponent(encoded));
-    } catch {
-      return encoded;
-    }
+  const withReferrerPolicy = html.replace(/<img\b([^>]*)>/gi, (tag, attrs: string) => {
+    if (/\breferrerpolicy\s*=/.test(attrs)) return tag;
+    return `<img referrerpolicy="no-referrer"${attrs}>`;
   });
+  return withReferrerPolicy.replace(
+    /\/api\/media\/proxy\?url=([^"'\s>]+)/g,
+    (_m, encoded: string) => {
+      try {
+        return escapeXml(decodeURIComponent(encoded));
+      } catch {
+        return encoded;
+      }
+    }
+  );
+}
+
+function buildPageInfoFeedHtml(info: NonNullable<PostDto["pageInfo"]>): string {
+  const parts: string[] = [];
+  const title = escapeXml(
+    info.title || (info.type === "video" ? "视频内容" : "外部链接")
+  );
+  if (info.type === "video" && info.videoUrl) {
+    const posterAttr = info.picUrl
+      ? ` poster="${escapeXml(info.picUrl)}"`
+      : "";
+    parts.push(
+      `<p><video controls="controls" preload="none" src="${escapeXml(info.videoUrl)}"${posterAttr}></video></p>`
+    );
+  }
+  if (info.url) {
+    parts.push(`<p><a href="${escapeXml(info.url)}">${title}</a></p>`);
+  } else if (info.title) {
+    parts.push(`<p>${title}</p>`);
+  }
+  return parts.join("\n");
 }
 
 function buildPostFeedHtml(post: PostDto): string {
@@ -44,13 +74,7 @@ function buildPostFeedHtml(post: PostDto): string {
   }
 
   if (post.pageInfo) {
-    const info = post.pageInfo;
-    const title = escapeXml(info.title || (info.type === "video" ? "视频内容" : "外部链接"));
-    if (info.url) {
-      parts.push(`<p><a href="${escapeXml(info.url)}">${title}</a></p>`);
-    } else if (info.title) {
-      parts.push(`<p>${title}</p>`);
-    }
+    parts.push(buildPageInfoFeedHtml(post.pageInfo));
   }
 
   if (post.retweeted) {
@@ -72,6 +96,9 @@ function buildPostFeedHtml(post: PostDto): string {
             )
             .join("")
         );
+      }
+      if (rt.pageInfo) {
+        rtParts.push(buildPageInfoFeedHtml(rt.pageInfo));
       }
     }
     parts.push(`<blockquote>${rtParts.join("")}</blockquote>`);
@@ -103,7 +130,7 @@ export function renderRssXml(posts: PostDto[], meta: FeedMeta): string {
       const title = escapeXml(buildPostTitle(post));
       const link = escapeXml(post.originalUrl);
       const pubDate = new Date(post.publishedAt).toUTCString();
-      const guid = escapeXml(`weibo-reader:post:${post.mid}`);
+      const guid = escapeXml(post.originalUrl);
       const author = escapeXml(post.screenName);
       const html = buildPostFeedHtml(post);
       return [
@@ -142,7 +169,7 @@ export function renderAtomXml(posts: PostDto[], meta: FeedMeta): string {
       const title = escapeXml(buildPostTitle(post));
       const link = escapeXml(post.originalUrl);
       const published = new Date(post.publishedAt).toISOString();
-      const id = escapeXml(`urn:weibo-reader:post:${post.mid}`);
+      const id = escapeXml(post.originalUrl);
       const author = escapeXml(post.screenName);
       const html = buildPostFeedHtml(post);
       return [
@@ -234,4 +261,80 @@ export function renderStarredMarkdown(posts: PostDto[]): string {
   }
 
   return lines.join("\n");
+}
+
+export interface RssHubFeedMeta {
+  title: string;
+  link: string;
+  description: string;
+  selfUrl: string;
+}
+
+/**
+ * Builds item titles in the same style as RSSHub's /weibo/user route
+ * (plain compact text clipped with ASCII "..." suffix).
+ */
+function buildRssHubTitle(post: PostDto): string {
+  const compact = (post.textPlain || "").replace(/\s+/g, " ").trim();
+  if (compact) {
+    return compact.length > 90 ? `${compact.slice(0, 90)}...` : compact;
+  }
+  if (post.retweeted) {
+    const rtText = (post.retweeted.textPlain || "").replace(/\s+/g, " ").trim();
+    const fallback = `转发 @${post.retweeted.screenName}${rtText ? `: ${rtText}` : ""}`;
+    return fallback.length > 90 ? `${fallback.slice(0, 90)}...` : fallback;
+  }
+  return "微博动态";
+}
+
+/**
+ * RSSHub-compatible RSS 2.0 output so existing clients can switch without
+ * editing subscription URLs or losing read state: <guid> and <link> both use
+ * the canonical weibo.com post URL, matching RSSHub's isPermaLink=false GUID.
+ */
+export function renderRssHubCompatibleXml(
+  posts: PostDto[],
+  meta: RssHubFeedMeta
+): string {
+  const lastBuild =
+    posts.length > 0
+      ? new Date(posts[0].publishedAt).toUTCString()
+      : new Date().toUTCString();
+  const items = posts
+    .map((post) => {
+      const title = escapeXml(buildRssHubTitle(post));
+      const link = escapeXml(post.originalUrl);
+      const pubDate = new Date(post.publishedAt).toUTCString();
+      const guid = escapeXml(post.originalUrl);
+      const creator = escapeXml(post.screenName);
+      const html = buildPostFeedHtml(post);
+      return [
+        "    <item>",
+        `      <title>${title}</title>`,
+        `      <description>${wrapCdata(html)}</description>`,
+        `      <link>${link}</link>`,
+        `      <guid isPermaLink="false">${guid}</guid>`,
+        `      <pubDate>${pubDate}</pubDate>`,
+        `      <dc:creator>${creator}</dc:creator>`,
+        "    </item>",
+      ].join("\n");
+    })
+    .join("\n");
+
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/elements/1.1/">',
+    "  <channel>",
+    `    <title>${escapeXml(meta.title)}</title>`,
+    `    <link>${escapeXml(meta.link)}</link>`,
+    `    <description>${escapeXml(meta.description)}</description>`,
+    `    <atom:link href="${escapeXml(meta.selfUrl)}" rel="self" type="application/rss+xml" />`,
+    "    <generator>weibo-reader</generator>",
+    "    <language>zh-CN</language>",
+    `    <lastBuildDate>${lastBuild}</lastBuildDate>`,
+    "    <ttl>15</ttl>",
+    items,
+    "  </channel>",
+    "</rss>",
+  ].join("\n");
 }

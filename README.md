@@ -92,6 +92,53 @@ npm run deploy            # 部署到 Cloudflare Workers
 | 设置、维护与媒体 | `GET /api/settings`、`PUT /api/settings`、`POST /api/settings/test-cookie`、`POST/DELETE /api/settings/rss-token`、`POST /api/maintenance/cleanup`、`GET /api/media/proxy` |
 | 导入导出与订阅源 | `GET /api/export/subscriptions`、`POST /api/import/subscriptions`、`GET /api/export/starred`、`GET /api/feed/:token/rss.xml`、`GET /api/feed/:token/atom.xml` |
 
+## 自托管部署（Miniflare 生产模式，无需 Cloudflare 账号）
+
+适用于内网 Linux 服务器（如 Ubuntu 24.04 x86_64，Node.js 22+）常驻运行：
+
+1. 本地构建：`npm ci && npm run build`（产物生成在 `.cloudflare/output/v1/workers/default/`）。
+2. 将源码（含 `migrations/`、`scripts/`、`node_modules/` 和构建产物）同步到目标目录（如 `/opt/weibo`）。生产运行依赖 `miniflare` 与 `cf`，已列入 `dependencies`。
+3. 用 systemd 托管启动脚本 `scripts/serve-prod.cjs`：
+
+```ini
+[Unit]
+Description=Weibo Reader (weibo-reader)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zhang
+WorkingDirectory=/opt/weibo
+Environment=HOST=0.0.0.0
+Environment=PORT=1200
+Environment=WEIBO_STATE_DIR=/opt/weibo/data
+Environment=CRON_INTERVAL_MS=900000
+EnvironmentFile=/etc/weibo.env
+ExecStart=/usr/bin/node /opt/weibo/scripts/serve-prod.cjs
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+SuccessExitStatus=143
+MemoryMax=500M
+
+[Install]
+WantedBy=multi-user.target
+```
+
+- `/etc/weibo.env`（权限 `0600`）里写 `SESSION_SECRET=<随机64位十六进制>`（可选再写 `ACCESS_PASSWORD=<口令>` 固定登录口令；不写在网页首次打开时自行初始化）。
+- 启动脚本会先调用 `cf d1 migrations apply` 在 `WEIBO_STATE_DIR` 完成本地 D1 迁移，再启动 Miniflare 并通过内部定时器驱动原生 `scheduled` 同步任务（默认每 15 分钟一轮）。
+- 可选环境变量：`CRON_INTERVAL_MS`（默认 900000）、`CRON_STARTUP_DELAY_MS`（首次定时延迟，默认 15000）。
+
+## RSSHub 兼容接口（无缝替代 RSSHub 微博源）
+
+- `GET /weibo/user/:uid`（也兼容末尾斜杠，支持 `?originalOnly=1`）：输出与 RSSHub 一致的 RSS 2.0 格式，`<guid>` 和 `<link>` 均为 `https://weibo.com/<uid>/<bid>`，客户端按 GUID 去重可保留已读状态。
+- 该路径免登录免 token：若该 UID 尚未订阅会自动加入订阅并立即抓取；10 分钟内走本地缓存，抓取失败有 5 分钟冷却并回退返回缓存内容。
+- `GET /healthz`：健康检查，返回 `ok`。
+- 设置面板的「单博主 RSS」直接生成上述格式链接；分组/星标/全部时间线聚合源仍使用带私有令牌的 `/api/feed/<token>/rss.xml`。
+
+> 安全提示：`/weibo/user/:uid` 不带鉴权且会自动写订阅，仅限内网/Tailscale 访问，请勿在公网路由器上映射该端口。
+
 ## 常用快捷键
 
 - `s`：收藏 / 取消收藏当前阅读的微博

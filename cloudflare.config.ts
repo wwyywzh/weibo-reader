@@ -20,7 +20,7 @@ export default defineConfig({
 		},
 		assets: {
 			notFoundHandling: "single-page-application",
-			runWorkerFirst: ["/api/*"],
+			runWorkerFirst: ["/api/*", "/weibo/*", "/healthz"],
 		},
 		triggers: [
 			triggers.scheduled({
